@@ -1,7 +1,25 @@
 /*
  * LIFX Light Manager
  * Namespace: Hubitat Integrations
- * Version: 1.6.10
+ * Version: 1.6.12
+ *
+ * 1.6.12 - much lighter on the hub when lights are switched:
+ * - A light command no longer re-reads every light. Keeping the Master Switch's on/off and member
+ *   counts in step used to rebuild the whole fleet twice per command (each light looked up in the
+ *   saved device table, sorted, then counted again); it is now one pass over the lights' cached
+ *   on/off values, run once per burst of commands, and only when a light actually changed state.
+ *   The Master Switch is sent switch/memberCount/onMemberCount only when a value changes.
+ * - One saved-table read per execution, not one per light, with lookups indexed instead of scanned.
+ * - Nothing sleeps in a rule's or dashboard's command any more: refresh no longer pauses, its
+ *   infrared query is scheduled, and colour/level commands no longer ask the bulb for an ACK that
+ *   nothing read (each ACK was another app execution) or hold a socket 4 s for it.
+ * - Responses the app does not act on (ACKs) are dropped before any lookup.
+ * - The packet sequence counter and the reconciliation token are no longer kept in state, so a
+ *   light command no longer writes the app's whole state back.
+ * - Lights still get the power-on packet on every level/colour/CT command, as in 1.6.11.
+ *
+ * 1.6.11 - always send the power-on packet with level, colour and colour-temperature commands,
+ *   whatever Hubitat's cached switch value says.
  *
  * 1.6.10 - background Discovery load reduction:
  * - Automatic background Discovery now runs once daily at 05:00 instead of hourly. Live hub
@@ -72,7 +90,7 @@ preferences {
 
 // Shown as the main page's subtitle (see mainPage()) so the running app's version is visible
 // without opening the code editor. Bump alongside the header comment above on every release.
-@Field static final String APP_VERSION = "1.6.11"
+@Field static final String APP_VERSION = "1.6.12"
 
 @Field static final Integer LIFX_PORT = 56700
 
@@ -181,6 +199,20 @@ preferences {
 @Field static final Integer FIRMWARE_RESEND_DELAY_MS = 2500
 @Field static final Integer WIFI_CHECK_RESEND_DELAY_MS = 2500
 @Field static final Integer MASTER_RECONCILE_DEBOUNCE_MS = 500
+// Delay before a refresh's infrared query follows its LightState query, scheduled rather than
+// slept so the command that asked for the refresh returns at once.
+@Field static final Integer REFRESH_INFRARED_DELAY_MS = 150
+
+// Per-execution caches. A non-static @Field is a field of the script instance, and Hubitat builds
+// a new script instance for every execution, so these start empty each time and never carry a
+// stale value from one execution into the next. They exist so one execution reads the saved
+// device table (atomicState.curatedRows, the bulk of this app's state) at most once, and builds
+// the Master Switch's control rows at most once, however many lights it touches.
+@Field Map curatedRowsThisRun = null
+@Field Map curatedIndexThisRun = null
+@Field List<Map> bulkRowsThisRun = null
+@Field Integer sequenceThisRun = null
+
 // The full worst-case discovery chain: validating, cloud/starting-lan, initial broadcast, fast
 // sweep, second broadcast, retry sweep pass 1, retry sweep pass 2, slow sweep - see
 // discoveryStepIndex(). Most runs finish early via allExpectedFound() well before step 8; this
@@ -443,13 +475,16 @@ void initialiseState() {
     if (atomicState.byIp == null) atomicState.byIp = [:]
     if (atomicState.cloudLights == null) atomicState.cloudLights = [:]
     if (atomicState.expectedIds == null) atomicState.expectedIds = [:]
-    if (state.sequence == null) state.sequence = 1
+    // 1.6.12: the packet sequence counter and the reconciliation token no longer live in state
+    // (each forced a state write on every light command); drop the keys older versions left.
+    if (state.sequence != null) state.remove("sequence")
+    if (state.reconcileToken != null) state.remove("reconcileToken")
     if (atomicState.status == null) atomicState.status = "idle"
     if (atomicState.phase == null) atomicState.phase = "Idle"
     if (atomicState.stats == null) atomicState.stats = emptyStats()
     if (atomicState.cloudStatus == null) atomicState.cloudStatus = "not tested"
     if (atomicState.curatedReady == null) atomicState.curatedReady = true
-    if (atomicState.curatedRows == null) atomicState.curatedRows = [:]
+    if (atomicState.curatedRows == null) saveCuratedRows([:])
     if (atomicState.discoveryMode == null) atomicState.discoveryMode = "cloud-led"
     if (atomicState.showAdvanced == null) atomicState.showAdvanced = false
     if (atomicState.childCreateResult == null) atomicState.childCreateResult = ""
@@ -644,7 +679,7 @@ void clearUnconfirmedLanDiscoveryFields() {
         if (!confirmedDuringValidation) clearLanFieldsForRow(row)
         curated[k] = row
     }
-    atomicState.curatedRows = curated
+    saveCuratedRows(curated)
 }
 
 void startLanDiscovery() {
@@ -753,7 +788,7 @@ void mergeCloudIntoCurated(Map cloud) {
             row.status = row.ip ? "No longer in LIFX Cloud - LAN IP retained" : "No longer in LIFX Cloud - LAN IP missing"
         }
     }
-    atomicState.curatedRows = curated
+    saveCuratedRows(curated)
 }
 
 // Finds a LAN-only row whose key is this cloud ID's exact or adjacent (cloud+1/cloud-1) match, so
@@ -1099,7 +1134,7 @@ void clearAllData() {
     atomicState.byIp = [:]
     atomicState.cloudLights = [:]
     atomicState.expectedIds = [:]
-    atomicState.curatedRows = [:]
+    saveCuratedRows([:])
     atomicState.stats = emptyStats()
     atomicState.status = "idle"
     atomicState.phase = "All discovery data cleared."
@@ -1451,7 +1486,7 @@ def parseLifx(response) {
             c.status = "LAN found - ${c.cloudMatchType}${mac && mac != cloudId ? ' - LAN UID ' + mac : ''}${protocolTargetUid && protocolTargetUid != mac ? ' - target ' + protocolTargetUid : ''}"
             if (dev.product) c.lanProduct = dev.product
             curated[cloudId] = c
-            atomicState.curatedRows = curated
+            saveCuratedRows(curated)
         }
     }
 
@@ -1593,7 +1628,7 @@ void mergeLanOnlyIntoCurated(Map dev) {
     row.lanLastSeen = now()
     row.status = "LAN discovered - no cloud match (cloud unavailable, or this device has no cloud presence)"
     curated[uid] = row
-    atomicState.curatedRows = curated
+    saveCuratedRows(curated)
 }
 
 
@@ -1793,7 +1828,7 @@ void renameDiscoveredLightsFromSettings() {
         }
     }
 
-    atomicState.curatedRows = curated
+    saveCuratedRows(curated)
     refreshMasterSwitchMembership()
 
     String result = "<b>Discovered-light rename action</b><br/>"
@@ -1922,7 +1957,7 @@ void removeSavedRowIfNoInstalledChild(String uidValue) {
     }
 
     curated.remove(uid)
-    atomicState.curatedRows = curated
+    saveCuratedRows(curated)
     try { app.removeSetting(childSelectSettingName(uid)) } catch (Throwable t) { log.debug "app.removeSetting(...) failed: ${t.message}" }
     try { app.removeSetting(discoveredLightRenameSettingName(uid)) } catch (Throwable t) { log.debug "app.removeSetting(...) failed: ${t.message}" }
     try { app.removeSetting(removeRowButtonName(uid)) } catch (Throwable t) { log.debug "app.removeSetting(...) failed: ${t.message}" }
@@ -2131,7 +2166,7 @@ void createOrUpdateChildDevicesForUids(List selectedUids, String actionLabel = "
         pauseExecution(100)
     }
 
-    atomicState.curatedRows = curated
+    saveCuratedRows(curated)
 
     processedSelectionUids.unique().each { uid ->
         try { app.removeSetting(childSelectSettingName(uid)) } catch (Throwable t) { log.debug "app.removeSetting(...) failed: ${t.message}" }
@@ -2330,7 +2365,9 @@ List managedLifxLightChildren() {
 Map rowForManagedChild(child) {
     if (!child) return [:]
 
-    Map row = rowForChild(child) ?: [:]
+    // A copy: the row below is filled in from the child's own data, and must not alter this
+    // execution's cached saved table (see curatedRowsOnce()).
+    Map row = [:] + ((rowForChild(child) ?: [:]) as Map)
 
     // Rebuild from the child device itself so the Master Switch never depends on a stale
     // creation-time cache. This is important when lights are added after the Master Switch
@@ -2379,10 +2416,21 @@ List<Map> bulkControlRows() {
     // Authoritative source is the current installed child-device list, not atomicState.curatedRows.
     // This ensures LIFX MASTER SWITCH includes all installed lights, including devices added
     // after initial Master Switch creation and after Master Switch recreation.
-    return managedLifxLightChildren()
-        .collect { child -> rowForManagedChild(child) as Map }
-        .findAll { row -> row && (row.ip ?: '').toString().trim() && lanUidForRow(row as Map) }
-        .sort { a, b -> compareUid(lanUidForRow(a as Map), lanUidForRow(b as Map)) }
+    //
+    // Built once per execution (see bulkRowsThisRun), with each row's sort key worked out once
+    // before sorting rather than twice per comparison inside the comparator. Keys are already
+    // normalised and never blank here, so plain string order is the same order compareUid() gave.
+    if (bulkRowsThisRun != null) return bulkRowsThisRun
+    List<Map> keyed = []
+    managedLifxLightChildren().each { child ->
+        Map row = rowForManagedChild(child) as Map
+        if (!row || !(row.ip ?: '').toString().trim()) return
+        String key = lanUidForRow(row)
+        if (key) keyed << [key: key, row: row]
+    }
+    keyed.sort { a, b -> (a.key as String) <=> (b.key as String) }
+    bulkRowsThisRun = keyed.collect { it.row as Map }
+    return bulkRowsThisRun
 }
 
 
@@ -2569,63 +2617,100 @@ void resendWifiCheck() {
     atomicState.wifiCheckResult = "WiFi signal check resent to ${rows.size()} device${rows.size() == 1 ? '' : 's'} that hadn't responded yet."
 }
 
+// Membership changes (a light added, updated or deleted) and the Master Switch's own refresh both
+// land here. Before 1.6.12 this and groupChildRefresh() were two copies of the same full rebuild.
 void refreshMasterSwitchMembership(masterDevice = null) {
-    def dev = masterDevice ?: getChildDevice(fastGroupDni())
-    if (!dev) return
-    List<Map> rows = bulkControlRows()
-    Integer total = rows.size()
-    Integer onCount = 0
-    rows.each { row ->
-        def child = getChildDevice(childDniForBulkRow(row as Map))
-        try { if (child?.currentValue('switch') == 'on') onCount++ } catch (Throwable t) { log.debug "child.currentValue(switch) failed: ${t.message}" }
-    }
-    try { dev.updateDataValue("memberCount", total.toString()) } catch (Throwable t) { log.debug "dev.updateDataValue(...) failed: ${t.message}" }
-    try { dev.sendEvent(name: "memberCount", value: total) } catch (Throwable t) { log.debug "sendEvent(memberCount) failed: ${t.message}" }
-    try { dev.sendEvent(name: "onMemberCount", value: onCount) } catch (Throwable t) { log.debug "sendEvent(onMemberCount) failed: ${t.message}" }
-    // Membership can change independently of any single command (a child deleted, or added after
-    // this Master Switch already existed) - recompute the aggregate switch state here too, using
-    // the same any-member-on semantics groupChildRefresh() already implements, so e.g. deleting the
-    // last active child doesn't leave the Master Switch stuck showing "on" with memberCount 0.
-    try { dev.sendEvent(name: "switch", value: onCount > 0 ? "on" : "off") } catch (Throwable t) { log.debug "sendEvent(switch) failed: ${t.message}" }
+    updateMasterSwitchState(masterDevice)
 }
 
-// Individual child commands and parsed LAN responses update that one child's own switch state,
-// but never previously touched the Master Switch's aggregate switch attribute - it only changed
-// via direct Master Switch commands or a manual refresh. This debounces a real aggregate
-// recomputation (groupChildRefresh(), which already implements any-member-on semantics) so a
-// burst of individual updates - e.g. a status-poll response wave - triggers one recomputation
-// rather than one per response.
+// The one place the Master Switch's aggregate is worked out: switch (on when any member is on),
+// memberCount and onMemberCount.
 //
-// unschedule() + runInMillis() alone is not a reliable debounce under load: live-hub testing
-// during a status-poll burst showed more executions of reconcileMasterSwitchState() than calls
-// to requestMasterStateReconciliation() that should have produced them - unschedule() can lose
-// the race against a runInMillis() that's still registering, letting more than one timer survive.
-// A token guard makes that race harmless: every request stamps the latest token, and a stale
-// execution (from a timer unschedule() failed to cancel) checks its own token against the
-// current one and no-ops instead of doing real work, regardless of how many timers survive.
-void requestMasterStateReconciliation() {
-    Integer token = ((state.reconcileToken ?: 0) as Integer) + 1
-    state.reconcileToken = token
-    try { unschedule("reconcileMasterSwitchState") } catch (Throwable t) { log.debug "unschedule(...) failed: ${t.message}" }
-    runInMillis(MASTER_RECONCILE_DEBOUNCE_MS, "reconcileMasterSwitchState", [data: [token: token]])
+// Cost per run: one getChildDevices() call and one cached switch value per light. It does not read
+// the saved device table, build control rows or sort anything (before 1.6.12 every light command
+// did all of that twice, once per light, with an atomicState read each time). Each of the three
+// attributes is sent only when its value actually changed, so a light command that leaves the
+// aggregate as it was sends the Master Switch nothing at all.
+void updateMasterSwitchState(masterDevice = null) {
+    List children = getChildDevices() ?: []
+    def dev = masterDevice ?: children.find { c -> c?.deviceNetworkId?.toString() == fastGroupDni() }
+    if (!dev) return
+    Integer total = 0
+    Integer onCount = 0
+    children.each { child ->
+        if (!isManagedLifxLightChild(child) || !masterMemberIsControllable(child)) return
+        total++
+        try { if (child.currentValue('switch') == 'on') onCount++ } catch (Throwable t) { log.debug "child.currentValue(switch) failed: ${t.message}" }
+    }
+    // Level is not touched here - the Master Switch is a virtual aggregate with no physical
+    // brightness of its own to refresh from the network, so a refresh should preserve whatever
+    // level was last actually commanded rather than inventing a binary 100/0 from on/off count.
+    // Membership can change independently of any single command (a child deleted, or added after
+    // this Master Switch already existed), so switch is recomputed here too - deleting the last
+    // active child must not leave the Master Switch showing "on" with memberCount 0.
+    sendMasterEventIfChanged(dev, "switch", onCount > 0 ? "on" : "off")
+    sendMasterEventIfChanged(dev, "memberCount", total)
+    sendMasterEventIfChanged(dev, "onMemberCount", onCount)
+    try {
+        if ((dev.getDataValue("memberCount") ?: "") != total.toString()) dev.updateDataValue("memberCount", total.toString())
+    } catch (Throwable t) { log.debug "dev.updateDataValue(memberCount) failed: ${t.message}" }
 }
 
+// Same membership rule bulkControlRows() applies (a light needs an IP and a LAN UID to be
+// commanded), without building the row: the IP is normally on the child's own data, and only a
+// light without one falls back to its saved row.
+private Boolean masterMemberIsControllable(child) {
+    if (childDataValue(child, "ip").trim()) return true
+    Map row = rowForManagedChild(child)
+    return (row?.ip ?: '').toString().trim() && lanUidForRow(row) ? true : false
+}
+
+private void sendMasterEventIfChanged(dev, String name, value) {
+    try {
+        if (dev.currentValue(name)?.toString() == value?.toString()) return
+        dev.sendEvent(name: name, value: value)
+    } catch (Throwable t) { log.debug "Master Switch sendEvent(${name}) failed: ${t.message}" }
+}
+
+// Individual child commands and parsed LAN responses update that one light's own switch state;
+// this brings the Master Switch's aggregate along with it. A burst of light commands (a rule or
+// a Google Home routine switching several lights) is coalesced into one updateMasterSwitchState()
+// run: each request replaces the pending one (overwrite: true), so the update runs once, 500 ms
+// after the last light in the burst.
+//
+// Before 1.6.12 this stamped a token in state and called unschedule() before scheduling - a state
+// write and an extra scheduler call on every light command - because the reconciliation it
+// scheduled was a full fleet rebuild that had to be kept from running twice. The update is now a
+// read of one cached value per light that sends nothing unless something changed, so a duplicate
+// run that slips through costs almost nothing and needs no guard.
+void requestMasterStateReconciliation() {
+    runInMillis(MASTER_RECONCILE_DEBOUNCE_MS, "reconcileMasterSwitchState", [overwrite: true])
+}
+
+// Requests the Master Switch update only when this light's switch value actually changes, so a
+// level or colour change on a light that was already on schedules nothing.
+private void reconcileIfSwitchChanged(String before, String after) {
+    if ((before ?: "") != (after ?: "")) requestMasterStateReconciliation()
+}
+
+// Scheduled by requestMasterStateReconciliation(). Keeps its Map parameter so a timer scheduled
+// by an older version (which passed a token) still runs after an upgrade.
 @SuppressWarnings("unused")
 def reconcileMasterSwitchState(Map data = null) {
-    Integer token = data?.token as Integer
-    if (token != null && token != (state.reconcileToken as Integer)) return
-    def master = getChildDevice(fastGroupDni())
-    if (master) groupChildRefresh(master)
+    updateMasterSwitchState()
 }
 
 void groupChildOn(device) {
     sendBulkSetPower(LIFX_FULL_ON, 0)
     try { device.sendEvent(name: "switch", value: "on") } catch (Throwable t) { log.debug "sendEvent(switch) failed: ${t.message}" }
+    // Brings onMemberCount along with the lights just switched (it previously stayed stale).
+    requestMasterStateReconciliation()
 }
 
 void groupChildOff(device) {
     sendBulkSetPower(LIFX_FULL_OFF, 0)
     try { device.sendEvent(name: "switch", value: "off") } catch (Throwable t) { log.debug "sendEvent(switch) failed: ${t.message}" }
+    requestMasterStateReconciliation()
 }
 
 void groupChildSetLevel(device, value, duration = 0) {
@@ -2635,6 +2720,7 @@ void groupChildSetLevel(device, value, duration = 0) {
         device.sendEvent(name: "level", value: level)
         device.sendEvent(name: "switch", value: level > 0 ? "on" : "off")
     } catch (Throwable t) { log.debug "groupChildSetLevel() sendEvent failed: ${t.message}" }
+    requestMasterStateReconciliation()
 }
 
 void groupChildSetColor(device, Map colorMap, duration = 0) {
@@ -2656,6 +2742,7 @@ void groupChildSetColor(device, Map colorMap, duration = 0) {
         device.sendEvent(name: "colorMode", value: "RGB")
         device.sendEvent(name: "switch", value: lvl > 0 ? "on" : "off")
     } catch (Throwable t) { log.debug "groupChildSetColor() sendEvent failed: ${t.message}" }
+    requestMasterStateReconciliation()
 }
 
 void groupChildSetHue(device, value) {
@@ -2676,24 +2763,11 @@ void groupChildSetColorTemperature(device, temperature = 3000, duration = 0) {
         device.sendEvent(name: "colorMode", value: "CT")
         device.sendEvent(name: "switch", value: lvl > 0 ? "on" : "off")
     } catch (Throwable t) { log.debug "groupChildSetColorTemperature() sendEvent failed: ${t.message}" }
+    requestMasterStateReconciliation()
 }
 
 void groupChildRefresh(device) {
-    List<Map> rows = bulkControlRows()
-    Integer total = rows.size()
-    Integer onCount = 0
-    rows.each { row ->
-        def child = getChildDevice(childDniForBulkRow(row as Map))
-        try { if (child?.currentValue('switch') == 'on') onCount++ } catch (Throwable t) { log.debug "child.currentValue(switch) failed: ${t.message}" }
-    }
-    // Level is not touched here - the Master Switch is a virtual aggregate with no physical
-    // brightness of its own to refresh from the network, so a refresh should preserve whatever
-    // level was last actually commanded rather than inventing a binary 100/0 from on/off count.
-    try {
-        device.sendEvent(name: "switch", value: onCount > 0 ? "on" : "off")
-        device.sendEvent(name: "memberCount", value: total)
-        device.sendEvent(name: "onMemberCount", value: onCount)
-    } catch (Throwable t) { log.debug "groupChildRefresh() sendEvent failed: ${t.message}" }
+    updateMasterSwitchState(device)
 }
 
 private void runColorEffectGroup(String baseColorName, String targetColorName, Integer periodMs, Integer waveform, Integer baseBrightness, Integer targetBrightness) {
@@ -3026,18 +3100,52 @@ void sendFastUdpToIp(Map row, Integer messageType, List<Integer> payload = []) {
     ))
 }
 
+// Every write of the saved device table goes through here, so this execution's cached copy and
+// the indexes and control rows built from it are dropped the moment the table changes.
+void saveCuratedRows(Map curated) {
+    atomicState.curatedRows = curated
+    curatedRowsThisRun = null
+    curatedIndexThisRun = null
+    bulkRowsThisRun = null
+}
+
+// The saved device table, read from atomicState once per execution (see curatedRowsThisRun).
+Map curatedRowsOnce() {
+    if (curatedRowsThisRun == null) curatedRowsThisRun = (atomicState.curatedRows ?: [:]) as Map
+    return curatedRowsThisRun
+}
+
+// Lookups rowForChild() needs, built once per execution in one pass over the saved table instead
+// of a linear scan of the whole table for every light looked up. First match wins, the same as
+// the find() calls these replace.
+Map curatedIndexOnce() {
+    if (curatedIndexThisRun != null) return curatedIndexThisRun
+    Map byDni = [:]
+    Map byLan = [:]
+    curatedRowsOnce().values().each { item ->
+        Map row = item as Map
+        String dni = childDniForRow(row)
+        if (dni && !byDni.containsKey(dni)) byDni[dni] = row
+        String lan = lanUidForRow(row)
+        if (lan && !byLan.containsKey(lan)) byLan[lan] = row
+    }
+    curatedIndexThisRun = [byDni: byDni, byLan: byLan]
+    return curatedIndexThisRun
+}
+
 Map rowForChild(device) {
     if (!device) return [:]
     String dni = device.deviceNetworkId?.toString()
-    Map curated = atomicState.curatedRows ?: [:]
-    Map found = curated.values().find { row -> childDniForRow(row as Map) == dni } as Map
+    Map curated = curatedRowsOnce()
+    Map index = curatedIndexOnce()
+    Map found = (index.byDni as Map)[dni] as Map
     if (found) return found
 
     String uid = normalisedUid(device.getDataValue('lanUid') ?: device.getDataValue('uid') ?: dni)
     if (uid && curated[uid]) return curated[uid] as Map
 
     // Curated rows are normally keyed by Cloud UID, while children are now keyed by LAN UID.
-    Map byLan = curated.values().find { row -> lanUidForRow(row as Map) == uid } as Map
+    Map byLan = uid ? (index.byLan as Map)[uid] as Map : null
     if (byLan) return byLan
 
     String cloudUid = normalisedUid(device.getDataValue('cloudUid'))
@@ -3051,9 +3159,17 @@ void childOnOffFallback(device, String value) {
 
 void childOn(device) {
     Map row = rowForManagedChild(device)
+    String switchBefore = childSwitchValue(device)
     sendSetPower(row, LIFX_FULL_ON, 0)
     try { device.sendEvent(name: "switch", value: "on") } catch (Throwable t) { log.debug "sendEvent(switch) failed: ${t.message}" }
-    requestMasterStateReconciliation()
+    reconcileIfSwitchChanged(switchBefore, "on")
+}
+
+// This light's switch value as Hubitat last recorded it, read before a command changes it so the
+// Master Switch is only asked to update when the light actually changes state.
+private String childSwitchValue(device) {
+    try { return device?.currentValue('switch')?.toString() ?: "" } catch (Throwable t) { log.debug "currentValue(switch) failed: ${t.message}" }
+    return ""
 }
 
 // Any handler that sends a real SET_COLOR (as opposed to a plain SET_POWER) cancels a running
@@ -3125,6 +3241,7 @@ private String deriveColorName(Integer hue100, Integer sat100, Integer kelvin) {
 
 void childOff(device) {
     Map row = rowForManagedChild(device)
+    String switchBefore = childSwitchValue(device)
     if ((device?.getDataValue("effectActive") ?: "false") == "true") {
         // See deviceDefaultLevel(): cancel the running waveform with a real SET_COLOR before the
         // power-off packet, so it doesn't silently resume next time the light is turned on.
@@ -3143,12 +3260,13 @@ void childOff(device) {
     }
     sendSetPower(row, LIFX_FULL_OFF, 0)
     try { device.sendEvent(name: "switch", value: "off") } catch (Throwable t) { log.debug "sendEvent(switch) failed: ${t.message}" }
-    requestMasterStateReconciliation()
+    reconcileIfSwitchChanged(switchBefore, "off")
 }
 
 void childSetLevel(device, value, duration = 0) {
     Integer level = clampInt(safeInt(value) ?: 0, PERCENT_MIN, PERCENT_MAX)
     Map row = rowForManagedChild(device)
+    String switchBefore = childSwitchValue(device)
     Integer durMs = durationMs(duration)
     Boolean effectWasActive = effectActiveAndClear(device)
     if (level <= 0) {
@@ -3174,7 +3292,7 @@ void childSetLevel(device, value, duration = 0) {
                 if (rowIsColourCapable(row)) device.sendEvent(name: "colorName", value: deriveColorName(0, 0, resetKelvin))
             }
         } catch (Throwable t) { log.debug "childSetLevel() sendEvent failed: ${t.message}" }
-        requestMasterStateReconciliation()
+        reconcileIfSwitchChanged(switchBefore, "off")
         return
     }
     Integer kelvin
@@ -3213,12 +3331,13 @@ void childSetLevel(device, value, duration = 0) {
             if (rowIsColourCapable(row)) device.sendEvent(name: "colorName", value: deriveColorName(0, 0, kelvin))
         }
     } catch (Throwable t) { log.debug "childSetLevel() sendEvent failed: ${t.message}" }
-    requestMasterStateReconciliation()
+    reconcileIfSwitchChanged(switchBefore, "on")
     // No blocking inline refresh after SET commands - events are updated optimistically.
 }
 
 void childSetColorTemperature(device, temp, level = null, duration = 0) {
     Map row = rowForManagedChild(device)
+    String switchBefore = childSwitchValue(device)
     // A real SET_COLOR (sent below regardless of branch) cancels any running Breathe/Pulse waveform,
     // so clear the flag or a later Off would wrongly think an effect is still active and force an
     // unwanted colour reset - this command already sets its own explicit kelvin/hue/saturation, so
@@ -3245,12 +3364,13 @@ void childSetColorTemperature(device, temp, level = null, duration = 0) {
         if (rowIsColourCapable(row)) device.sendEvent(name: "colorName", value: deriveColorName(0, 0, kelvin))
         device.sendEvent(name: "switch", value: lvl > 0 ? "on" : "off")
     } catch (Throwable t) { log.debug "childSetColorTemperature() sendEvent failed: ${t.message}" }
-    requestMasterStateReconciliation()
+    reconcileIfSwitchChanged(switchBefore, lvl > 0 ? "on" : "off")
     // No blocking inline refresh after SET commands - events are updated optimistically.
 }
 
 void childSetColor(device, Map colorMap, duration = 0) {
     Map row = rowForManagedChild(device)
+    String switchBefore = childSwitchValue(device)
     // See childSetColorTemperature(): a real SET_COLOR (sent below) cancels any running effect, so
     // clear the flag here too.
     effectActiveAndClear(device)
@@ -3285,7 +3405,7 @@ void childSetColor(device, Map colorMap, duration = 0) {
         device.sendEvent(name: "colorName", value: deriveColorName(hue100, sat100, kelvin))
         device.sendEvent(name: "switch", value: lvl > 0 ? "on" : "off")
     } catch (Throwable t) { log.debug "childSetColor() sendEvent failed: ${t.message}" }
-    requestMasterStateReconciliation()
+    reconcileIfSwitchChanged(switchBefore, lvl > 0 ? "on" : "off")
     // No blocking inline refresh after SET commands - events are updated optimistically.
 }
 
@@ -3300,7 +3420,7 @@ void childSetSaturation(device, value) {
 void childSetInfraredLevel(device, value) {
     Map row = rowForManagedChild(device)
     Integer level = clampInt(safeInt(value) ?: 0, PERCENT_MIN, PERCENT_MAX)
-    sendLifxToRow(row, LIFX_MSG.LIGHT_SET_INFRARED, u16le(scalePercentToLifx(level)), true, false, "parseChildLifx", 1, 0) // ack requested
+    sendLifxToRow(row, LIFX_MSG.LIGHT_SET_INFRARED, u16le(scalePercentToLifx(level)), false, false, "parseChildLifx", 1, 0) // no ACK: nothing reads it
     try { device.sendEvent(name: "IRLevel", value: level) } catch (Throwable t) { log.debug "sendEvent(IRLevel) failed: ${t.message}" }
     try { device.sendEvent(name: "infraredLevel", value: level) } catch (Throwable t) { log.debug "sendEvent(infraredLevel) failed: ${t.message}" }
     // No blocking inline refresh after SET commands - events are updated optimistically.
@@ -3348,6 +3468,7 @@ private void runColorEffect(Map row, device, String baseColorName, String target
         log.debug "runColorEffect: no row/IP for ${device?.displayName} - nothing sent."
         return
     }
+    String switchBefore = childSwitchValue(device)
     List<Integer> base = resolveNamedColor(baseColorName)
     List<Integer> target = resolveNamedColor(targetColorName)
     Integer baseKelvin = clampKelvin(row, base[2])
@@ -3375,13 +3496,13 @@ private void runColorEffect(Map row, device, String baseColorName, String target
         // Either endpoint being bright enough to have triggered power-on above counts as "on" -
         // and a bulb that was already on before the effect started shouldn't flip to "off" here
         // just because this particular effect's base level happens to be 0.
-        boolean effectOn = baseLevel > 0 || targetLevel > 0 || device?.currentValue('switch') == 'on'
+        boolean effectOn = baseLevel > 0 || targetLevel > 0 || switchBefore == 'on'
         device?.sendEvent(name: "switch", value: effectOn ? "on" : "off")
     } catch (Throwable t) { log.debug "runColorEffect() sendEvent failed: ${t.message}" }
     // Marks this device so Off knows to cancel the waveform (see EFFECT_RESET_LEVEL) before
     // powering off, instead of leaving it to silently resume next time the light is turned on.
     try { device?.updateDataValue("effectActive", "true") } catch (Throwable t) { log.debug "runColorEffect() updateDataValue failed: ${t.message}" }
-    requestMasterStateReconciliation()
+    reconcileIfSwitchChanged(switchBefore, (baseLevel > 0 || targetLevel > 0 || switchBefore == 'on') ? "on" : "off")
 }
 
 void childBreathe(device, baseColorName, targetColorName, speedSeconds = null, baseBrightness = null, targetBrightness = null) {
@@ -3397,25 +3518,25 @@ void childPulse(device, baseColorName, targetColorName, speedSeconds = null, bas
 }
 
 void childRefresh(device) {
-    // Both pauseExecution calls below block whatever calling context invoked childRefresh (Rule
-    // Machine, dashboard, Google Home) - up to 160ms total for IR-capable devices.
+    // Returns at once: nothing here sleeps in the caller (Rule Machine, dashboard, Google Home).
+    // Before 1.6.12 this slept 80-160 ms and also sent GET_POWER, which only repeated the power
+    // value LightState already carries - one more packet and one more parse execution per refresh.
     Map row = rowForManagedChild(device)
     sendLifxToRow(row, LIFX_MSG.LIGHT_GET, [], false, true, "parseChildLifx", 1, 0)         // response requested
-    pauseExecution(80)
-    sendLifxToRow(row, LIFX_MSG.LIGHT_GET_POWER, [], false, true, "parseChildLifx", 1, 0)   // response requested
     if (truthy(row.hasIr)) {
-        pauseExecution(80)
-        sendLifxToRow(row, LIFX_MSG.LIGHT_GET_INFRARED, [], false, true, "parseChildLifx", 1, 0) // response requested
+        // The infrared query follows shortly on a scheduled call rather than a sleep. overwrite:
+        // false so refreshing several IR lights together queues one query for each of them.
+        String dni = device?.deviceNetworkId?.toString()
+        if (dni) runInMillis(REFRESH_INFRARED_DELAY_MS, "childRefreshInfrared", [overwrite: false, data: [dni: dni]])
     }
 }
 
-void refreshChildSoon(device, Integer delayMs = 350) {
-    // Hubitat cannot pass a device wrapper reliably through runInMillis, so do a bounded inline refresh delay.
-    // Blocks whatever called this (up to 1200ms) - not just a scheduled job internally.
-    try {
-        pauseExecution(clampInt(delayMs ?: 350, 100, 1200))
-        childRefresh(device)
-    } catch (Throwable t) { log.debug "refreshChildSoon() failed: ${t.message}" }
+@SuppressWarnings("unused")
+void childRefreshInfrared(Map data) {
+    def child = data?.dni ? getChildDevice(data.dni.toString()) : null
+    if (!child) return
+    Map row = rowForManagedChild(child)
+    sendLifxToRow(row, LIFX_MSG.LIGHT_GET_INFRARED, [], false, true, "parseChildLifx", 1, 0) // response requested
 }
 
 void sendSetPower(Map row, Integer power, Integer durationMs = 0) {
@@ -3427,35 +3548,41 @@ void sendSetPower(Map row, Integer power, Integer durationMs = 0) {
 
 void sendSetColor(Map row, Integer hue, Integer saturation, Integer brightness, Integer kelvin, Integer durationMs = 0) {
     List<Integer> payload = buildHsbkPayload(hue, saturation, brightness, clampKelvin(row, kelvin ?: 3500), durationMs)
-    sendLifxToRow(row, LIFX_MSG.LIGHT_SET_COLOR, payload, true, false, "parseChildLifx", 1, 0) // ack requested
+    // No ACK requested: nothing reads it, and each ACK came back as one more app execution.
+    sendLifxToRow(row, LIFX_MSG.LIGHT_SET_COLOR, payload, false, false, "parseChildLifx", 1, 0)
 }
 
+// repeatPauseMs is kept for callers' signatures but no longer sleeps: no caller asks for more than
+// one send, and a sleep here would hold up whatever command handler called this.
 void sendLifxToRow(Map row, Integer messageType, List<Integer> payload = [], Boolean ackRequested = false, Boolean responseRequired = false, String callback = "parseChildLifx", Integer repeats = 1, Integer repeatPauseMs = 0) {
     if (!row?.ip) return
     List<String> targets = controlUidCandidatesForRow(row)
     if (!targets) return
     Integer port = safeInt(row.port) ?: LIFX_PORT
     Integer count = clampInt(repeats ?: 1, 1, 3)
+    // Only a packet whose reply is read waits for one. A fire-and-forget command (no ACK, no
+    // response) is sent the same way as the fast on/off path: no callback, response ignored and a
+    // 1-second socket timeout, instead of a 4-second wait for a reply nobody reads.
+    Boolean awaitsReply = (ackRequested == true) || (responseRequired == true)
+    Map options = [
+        type: hubitat.device.HubAction.Type.LAN_TYPE_UDPCLIENT,
+        destinationAddress: "${row.ip}:${port}".toString(),
+        encoding: hubitat.device.HubAction.Encoding.HEX_STRING,
+        ignoreWarning: true,
+        parseWarning: false
+    ]
+    if (awaitsReply) {
+        options.timeout = 4
+        options.callback = callback
+    } else {
+        options.ignoreResponse = true
+        options.timeout = 1
+    }
 
-    targets.eachWithIndex { target, targetIndex ->
+    targets.each { target ->
         String packet = buildLifxPacketForTarget(messageType, payload ?: [], target.toString(), false, ackRequested == true, responseRequired == true)
         for (int i = 0; i < count; i++) {
-            sendHubCommand(new hubitat.device.HubAction(
-                packet,
-                hubitat.device.Protocol.LAN,
-                [
-                    type: hubitat.device.HubAction.Type.LAN_TYPE_UDPCLIENT,
-                    destinationAddress: "${row.ip}:${port}",
-                    encoding: hubitat.device.HubAction.Encoding.HEX_STRING,
-                    ignoreWarning: true,
-                    parseWarning: false,
-                    timeout: 4,
-                    callback: callback
-                ]
-            ))
-            // Blocks whatever command handler called sendLifxToRow (button, Rule Machine, Google
-            // Home); up to (targets x repeats) x repeatPauseMs ms total per invocation.
-            if ((i < count - 1 || targetIndex < targets.size() - 1) && (repeatPauseMs ?: 0) > 0) pauseExecution(clampInt(repeatPauseMs ?: 50, 20, 200))
+            sendHubCommand(new hubitat.device.HubAction(packet, hubitat.device.Protocol.LAN, [:] + options))
         }
     }
 }
@@ -3464,11 +3591,18 @@ void sendLifxToRow(Map row, Integer messageType, List<Integer> payload = [], Boo
 def parseChildLifx(response) {
     Map parsed = parseLifxResponse(response)
     if (!parsed || parsed.error) return
+    // Decide from the message type alone whether there is anything to do, before reading the saved
+    // device table or looking up the light: an ACK, or any type this handler does not act on, used
+    // to cost a full lookup first and then do nothing.
+    Integer msgType = parsed.type as Integer
+    if (msgType == LIFX_MSG.ACK) return // LIFX acknowledgement for SET workflows
+    if (!(msgType in [LIFX_MSG.LIGHT_STATE, LIFX_MSG.LIGHT_STATE_POWER, LIFX_MSG.LIGHT_STATE_INFRARED])) return
 
     String sourceMac = normaliseMac(parsed.sourceMac ?: parsed.mac ?: parsed.target)
     String protocolTargetUid = normaliseMac(parsed.target ?: parsed.protocolTarget ?: parsed.mac)
-    Map match = findCuratedMatchForLanUid(sourceMac, atomicState.curatedRows ?: [:])
-    if (!match && protocolTargetUid) match = findCuratedMatchForControlUid(protocolTargetUid, atomicState.curatedRows ?: [:])
+    Map curated = curatedRowsOnce()
+    Map match = findCuratedMatchForLanUid(sourceMac, curated)
+    if (!match && protocolTargetUid) match = findCuratedMatchForControlUid(protocolTargetUid, curated)
     Map row = match?.curated as Map
     def child = row ? getChildDevice(childDniForRow(row)) : null
     if (!child) {
@@ -3485,9 +3619,7 @@ def parseChildLifx(response) {
     if (!child) return
 
     try {
-        if ((parsed.type as Integer) == LIFX_MSG.ACK) {
-            return // LIFX acknowledgement for SET workflows
-        } else if ((parsed.type as Integer) == LIFX_MSG.LIGHT_STATE) {
+        if (msgType == LIFX_MSG.LIGHT_STATE) {
             Map light = parseLightState(parsed.payloadHex)
             Integer hue100 = scaleDown100(light.hue ?: 0)
             Integer saturation = scaleDown100(light.saturation ?: 0)
@@ -3495,7 +3627,9 @@ def parseChildLifx(response) {
             // "label" reflects Hubitat's own local naming (see childLabelForRow()), set at child
             // creation/rename time - the physical bulb's raw label is intentionally not synced
             // back on refresh, since that would silently overwrite a user's local rename.
-            child.sendEvent(name: "switch", value: ((light.power ?: 0) as Integer) > 0 ? "on" : "off")
+            String switchBefore = childSwitchValue(child)
+            String switchNow = ((light.power ?: 0) as Integer) > 0 ? "on" : "off"
+            child.sendEvent(name: "switch", value: switchNow)
             child.sendEvent(name: "level", value: scaleDown100(light.brightness ?: 0))
             // Mono White declares neither ColorControl nor ColorTemperature, and Tunable White
             // declares ColorTemperature but not ColorControl - only emit the events a device's
@@ -3518,14 +3652,18 @@ def parseChildLifx(response) {
             // A LightState response can reflect a power change made outside Hubitat too (a routine
             // refresh/poll uses LIGHT_GET, not LIGHT_GET_POWER) - reconcile the Master Switch
             // aggregate here as well, matching what the LIGHT_STATE_POWER branch below already does.
-            requestMasterStateReconciliation()
-        } else if ((parsed.type as Integer) == LIFX_MSG.LIGHT_STATE_POWER) {
+            // Only when the light's switch actually changed: a refresh that confirms what Hubitat
+            // already shows has nothing to bring along.
+            reconcileIfSwitchChanged(switchBefore, switchNow)
+        } else if (msgType == LIFX_MSG.LIGHT_STATE_POWER) {
             Integer power = leU16(parsed.payloadHex, 0)
-            child.sendEvent(name: "switch", value: power > 0 ? "on" : "off")
+            String switchBefore = childSwitchValue(child)
+            String switchNow = power > 0 ? "on" : "off"
+            child.sendEvent(name: "switch", value: switchNow)
             // A power-state response can reflect a change made outside Hubitat (LIFX app,
             // physical switch, another controller) - reconcile the Master Switch aggregate too.
-            requestMasterStateReconciliation()
-        } else if ((parsed.type as Integer) == LIFX_MSG.LIGHT_STATE_INFRARED) {
+            reconcileIfSwitchChanged(switchBefore, switchNow)
+        } else if (msgType == LIFX_MSG.LIGHT_STATE_INFRARED) {
             Integer ir = leU16(parsed.payloadHex, 0)
             Integer irLevel = scaleDown100(ir)
             child.sendEvent(name: "IRLevel", value: irLevel)
@@ -4158,10 +4296,12 @@ String buildLifxPacket(Integer messageType) {
 }
 
 Integer nextSequence() {
-    // Not read back anywhere for response correlation, so a lazily-persisted counter
-    // in `state` avoids the synchronous per-packet write cost of `atomicState`.
-    Integer seq = ((state.sequence ?: 1) as Integer) & 0xff
-    state.sequence = ((seq + 1) & 0xff)
+    // Not read back anywhere for response correlation, so it is not persisted at all: a counter
+    // seeded from the clock and kept for this execution only. Persisting it in `state` made every
+    // light command write the app's whole state back at the end of its execution.
+    if (sequenceThisRun == null) sequenceThisRun = (now() & 0xff) as Integer
+    Integer seq = sequenceThisRun & 0xff
+    sequenceThisRun = (seq + 1) & 0xff
     return seq
 }
 

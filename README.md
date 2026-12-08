@@ -1,6 +1,6 @@
 # LIFX Light Manager for Hubitat
 
-**Version:** 1.6.10
+**Version:** 1.6.12
 
 LIFX Light Manager is a Hubitat app and driver package for discovering, creating and locally controlling LIFX lights. It combines LIFX Cloud metadata with local LAN discovery so devices can be named and classified accurately, then controlled locally over the network after child devices are created.
 
@@ -136,8 +136,8 @@ Updating the selected child refreshes the stored device data and the visible `La
 
 | Component | Version |
 |---|---|
-| Package | 1.6.10 |
-| App | 1.6.10 |
+| Package | 1.6.12 |
+| App | 1.6.12 |
 | White Mono driver | 1.5.7 |
 | Tunable White driver | 1.5.7 |
 | Colour driver | 1.5.8 |
@@ -158,6 +158,10 @@ This project takes its structural cues for the LIFX LAN packet layer from Robert
 Meghan Clark's **lifxlan** Python library (MIT licensed) was also consulted as reference material for the LIFX LAN protocol layer during development.
 
 ## Status
+
+**1.6.12:** Much lighter on the hub. A light command no longer re-reads every light: the Master Switch's on/off state and member counts are now worked out in one pass over the lights' own on/off values, once per burst of commands and only when a light actually changed, and the Master Switch is sent an update only when a value changes. Before, every command rebuilt the whole fleet twice. Rules, dashboards and Google Home no longer wait on pauses inside the app: refresh returns at once, and colour and level commands no longer ask bulbs for receipts that nothing read. Lights still get the power-on packet on every level, colour and colour-temperature command, as in 1.6.11.
+
+**1.6.11:** Fixes lights that could stay dark when Hubitat thought they were already on (for example after being switched off in the LIFX app). Colour and colour-temperature commands now always send power-on too.
 
 **1.6.10:** Background Discovery now runs once daily at 05:00 instead of hourly, making routine maintenance gentler on the hub. Discovery can still be started manually whenever a new light or network change needs to be found sooner. Firmware and WiFi checks remain daily at 04:15 and 05:15.
 

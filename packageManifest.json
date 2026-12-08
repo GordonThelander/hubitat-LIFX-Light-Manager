@@ -1,10 +1,10 @@
 {
   "packageName": "LIFX Light Manager",
   "author": "Gordon Thelander",
-  "version": "1.6.11",
+  "version": "1.6.12",
   "minimumHEVersion": "1.0.0",
-  "dateReleased": "2026-08-23",
-  "releaseNotes": "1.6.11 fixes lights that could stay dark when Hubitat thought they were already on (for example after being switched off in the LIFX app). Colour and colour-temperature commands now always send power-on too.",
+  "dateReleased": "2026-12-08",
+  "releaseNotes": "1.6.12 is much lighter on the hub. A light command no longer re-reads every light to update the Master Switch: its on/off and member counts are worked out once per burst of commands, only when a light actually changed, and sent only when they change. Rules, dashboards and Google Home no longer wait on pauses inside the app, and colour and level commands no longer ask bulbs for receipts nobody read. Lights still get the power-on packet on every level, colour and colour-temperature command.",
   "apps": [
     {
       "id": "1f1a7a3b-9c42-4a68-b9d1-12d0d5af1001",
@@ -14,7 +14,7 @@
       "required": true,
       "oauth": false,
       "primary": true,
-      "version": "1.6.11"
+      "version": "1.6.12"
     }
   ],
   "drivers": [
