@@ -2942,8 +2942,8 @@ private void sendPowerOnIfNeeded(Map row, child, Integer durationMs = 0) {
     //
     // Sent every time, whatever Hubitat's cached switch says (GPT-02 reversed, 1.6.11, 2026-11-21;
     // backported from dev). With status polling off, the cached state cannot be known: on 2026-11-21
-    // a Master Switch command left eleven bulbs cached "on" while two were physically off, and the
-    // Guest Toilet's next colour-temperature command changed its colour and left it dark while
+    // a Master Switch command left bulbs cached "on" while some were physically off, and the
+    // next colour-temperature command changed its colour and left it dark while
     // Hubitat reported success. A device whose state cannot be polled gets the instruction carried
     // out, never skipped on a guess. Cost: one unicast packet per level/colour/CT command, which are
     // motion- and user-driven, not the discovery broadcasts behind the earlier overload. Every caller
