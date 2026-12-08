@@ -1,6 +1,6 @@
 # LIFX Light Manager for Hubitat
 
-**Version:** 1.6.10
+**Version:** 1.6.13
 
 LIFX Light Manager is a Hubitat app and driver package for discovering, creating and locally controlling LIFX lights. It combines LIFX Cloud metadata with local LAN discovery so devices can be named and classified accurately, then controlled locally over the network after child devices are created.
 
@@ -20,7 +20,7 @@ LIFX Light Manager is a Hubitat app and driver package for discovering, creating
 - Supports optional lightweight LAN polling of installed child devices.
 - Supports an on-demand firmware version check over LAN for every saved device, including ones not yet installed as child devices.
 - Supports an on-demand WiFi signal strength check over LAN, shown in dBm in the device preparation table where the device reports a genuine dBm reading (some LIFX generations report an alternate signal-quality scale instead, shown as such rather than mislabelled dBm).
-- Supports optional background maintenance: Discovery runs daily at 05:00, while firmware and WiFi signal checks also run once daily, so the device table stays current without opening the app.
+- Supports optional background maintenance: Discovery runs daily at 03:40, with WiFi signal and firmware checks at 03:55 and 04:15, clear of the hub's usual early-morning restart window, so the device table stays current without opening the app.
 - LAN discovery auto-detects the hub's own /24 subnet, with an optional manual subnet-prefix override preference for networks larger than a /24 or on a different VLAN - an invalid override shows a visible error and falls back to automatic detection.
 - Supports native LIFX **Breathe** and **Pulse** colour effects as Rule Machine Custom Actions, see [Breathe / Pulse colour effects](#breathe--pulse-colour-effects) below. Turning a light off while an effect is running now cancels it, instead of it silently resuming next time the light comes on.
 - Each local driver has its own configurable default level/colour temperature and an Apply Default command, used both on demand and whenever Off needs to cancel a running Breathe/Pulse effect.
@@ -136,13 +136,13 @@ Updating the selected child refreshes the stored device data and the visible `La
 
 | Component | Version |
 |---|---|
-| Package | 1.6.10 |
-| App | 1.6.10 |
-| White Mono driver | 1.5.7 |
-| Tunable White driver | 1.5.7 |
-| Colour driver | 1.5.8 |
-| Plus Colour driver | 1.5.8 |
-| Master Switch driver | 1.5.4 |
+| Package | 1.6.13 |
+| App | 1.6.13 |
+| White Mono driver | 1.5.8 |
+| Tunable White driver | 1.5.8 |
+| Colour driver | 1.5.9 |
+| Plus Colour driver | 1.5.9 |
+| Master Switch driver | 1.5.5 |
 
 ## Known limitations
 
@@ -158,6 +158,12 @@ This project takes its structural cues for the LIFX LAN packet layer from Robert
 Meghan Clark's **lifxlan** Python library (MIT licensed) was also consulted as reference material for the LIFX LAN protocol layer during development.
 
 ## Status
+
+**1.6.13:** Background discovery no longer runs at the moment the hub restarts each day: it now runs at 03:40, the WiFi check at 03:55 and the firmware check at 04:15, clear of 04:45-05:20. A discovery that a restart interrupted, or that started over 10 minutes ago, is reset to idle instead of staying stuck (saved lights, child devices and settings are kept). Upgraded installs move to the new times by themselves on the first scheduled job or main-page view after the upgrade; pressing Done in the app does it too. A light switching no longer makes the app re-check every light; it only updates the Master Switch when something actually changed, and Master Switch commands look each light up once. New Advanced > Troubleshooting switch, "Enable trace logging", writes one debug line per app execution for deep troubleshooting and turns itself off after an hour. The lights' and the Master Switch's "Enable debug logging" setting now works, logging each command, and also turns itself off after an hour.
+
+**1.6.12:** Much lighter on the hub. A light command no longer re-reads every light: the Master Switch's on/off state and member counts are now worked out in one pass over the lights' own on/off values, once per burst of commands and only when a light actually changed, and the Master Switch is sent an update only when a value changes. Before, every command rebuilt the whole fleet twice. Rules, dashboards and Google Home no longer wait on pauses inside the app: refresh returns at once, and colour and level commands no longer ask bulbs for receipts that nothing read. Lights still get the power-on packet on every level, colour and colour-temperature command, as in 1.6.11.
+
+**1.6.11:** Fixes lights that could stay dark when Hubitat thought they were already on (for example after being switched off in the LIFX app). Colour and colour-temperature commands now always send power-on too.
 
 **1.6.10:** Background Discovery now runs once daily at 05:00 instead of hourly, making routine maintenance gentler on the hub. Discovery can still be started manually whenever a new light or network change needs to be found sooner. Firmware and WiFi checks remain daily at 04:15 and 05:15.
 

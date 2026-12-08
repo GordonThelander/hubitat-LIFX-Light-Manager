@@ -1,10 +1,10 @@
 {
   "packageName": "LIFX Light Manager",
   "author": "Gordon Thelander",
-  "version": "1.6.11",
+  "version": "1.6.13",
   "minimumHEVersion": "1.0.0",
-  "dateReleased": "2026-08-23",
-  "releaseNotes": "1.6.11 fixes lights that could stay dark when Hubitat thought they were already on (for example after being switched off in the LIFX app). Colour and colour-temperature commands now always send power-on too.",
+  "dateReleased": "2026-12-08",
+  "releaseNotes": "1.6.13: Background discovery no longer runs at the moment the hub restarts each day (it now runs at 03:40, the WiFi check at 03:55 and the firmware check at 04:15), and a discovery interrupted by a restart is reset instead of staying stuck. Upgraded installs move to the new times by themselves. A light switching no longer makes the app re-check every light; it only updates the Master Switch when something actually changed. A trace logging switch for troubleshooting (Advanced > Troubleshooting), which turns itself off after an hour. The lights' and Master Switch's debug logging setting now works, and also turns itself off after an hour.",
   "apps": [
     {
       "id": "1f1a7a3b-9c42-4a68-b9d1-12d0d5af1001",
@@ -14,7 +14,7 @@
       "required": true,
       "oauth": false,
       "primary": true,
-      "version": "1.6.11"
+      "version": "1.6.13"
     }
   ],
   "drivers": [
@@ -24,7 +24,7 @@
       "namespace": "Hubitat Integrations",
       "location": "https://raw.githubusercontent.com/GordonThelander/hubitat-LIFX-Light-Manager/main/drivers/LIFX_Local_White_Mono_Driver.groovy",
       "required": true,
-      "version": "1.5.7"
+      "version": "1.5.8"
     },
     {
       "id": "1f1a7a3b-9c42-4a68-b9d1-12d0d5af2002",
@@ -32,7 +32,7 @@
       "namespace": "Hubitat Integrations",
       "location": "https://raw.githubusercontent.com/GordonThelander/hubitat-LIFX-Light-Manager/main/drivers/LIFX_Local_Tunable_White_Driver.groovy",
       "required": true,
-      "version": "1.5.7"
+      "version": "1.5.8"
     },
     {
       "id": "1f1a7a3b-9c42-4a68-b9d1-12d0d5af2003",
@@ -40,7 +40,7 @@
       "namespace": "Hubitat Integrations",
       "location": "https://raw.githubusercontent.com/GordonThelander/hubitat-LIFX-Light-Manager/main/drivers/LIFX_Local_Colour_Driver.groovy",
       "required": true,
-      "version": "1.5.8"
+      "version": "1.5.9"
     },
     {
       "id": "1f1a7a3b-9c42-4a68-b9d1-12d0d5af2004",
@@ -48,7 +48,7 @@
       "namespace": "Hubitat Integrations",
       "location": "https://raw.githubusercontent.com/GordonThelander/hubitat-LIFX-Light-Manager/main/drivers/LIFX_Local_Plus_Colour_Driver.groovy",
       "required": true,
-      "version": "1.5.8"
+      "version": "1.5.9"
     },
     {
       "id": "1f1a7a3b-9c42-4a68-b9d1-12d0d5af3001",
@@ -56,7 +56,7 @@
       "namespace": "Hubitat Integrations",
       "location": "https://raw.githubusercontent.com/GordonThelander/hubitat-LIFX-Light-Manager/main/drivers/LIFX_Master_Switch_Driver.groovy",
       "required": true,
-      "version": "1.5.4"
+      "version": "1.5.5"
     }
   ]
 }
