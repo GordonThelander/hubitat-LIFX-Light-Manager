@@ -109,12 +109,21 @@ private void fastPower(String value) {
             timeout: 1
         ]
     ))
-    try { sendEvent(name: "switch", value: value, displayed: false) } catch (Throwable t) { log.debug "sendEvent(switch) failed: ${t.message}" }
     // SetLightPower (117) does not change brightness on the bulb, so `level` is left untouched here.
+    // The packet above is always sent. Only a real change of the switch value is recorded and
+    // passed to the app: a light already showing this value sends no event and does not wake the
+    // app at all (before 1.6.13 every on/off made the app recount the Master Switch).
+    String switchBefore = null
+    try { switchBefore = device.currentValue("switch")?.toString() } catch (Throwable t) { log.debug "currentValue(switch) failed: ${t.message}" }
+    if (switchBefore == value) {
+        if (debugLogging) log.debug "${device.displayName}: sent ${value} to ${ip}; already ${value}, nothing to update"
+        return
+    }
+    try { sendEvent(name: "switch", value: value, displayed: false) } catch (Throwable t) { log.debug "sendEvent(switch) failed: ${t.message}" }
     // Fast path bypasses the parent app entirely for speed, so it must separately trigger Master
     // Switch reconciliation - childOn()/childOff() in the app do this, but this path never calls them.
-    if (debugLogging) log.debug "${device.displayName}: sent ${value} to ${ip}, asking the app to update the Master Switch"
-    try { parent.requestMasterStateReconciliation() } catch (Throwable t) { log.debug "requestMasterStateReconciliation() failed: ${t.message}" }
+    if (debugLogging) log.debug "${device.displayName}: sent ${value} to ${ip}, switch ${switchBefore} -> ${value}, asking the app to update the Master Switch"
+    try { parent.requestMasterStateReconciliation([dni: device.deviceNetworkId, switch: value]) } catch (Throwable t) { log.debug "requestMasterStateReconciliation() failed: ${t.message}" }
 }
 
 private String fastSetPowerPacketHex(Integer power, Integer durationMs = 0) {

@@ -17,6 +17,13 @@
  * - Advanced > Troubleshooting: "Enable trace logging" writes one debug line per app execution
  *   (scheduled steps, light commands, LAN responses, page views) with the discovery state. It
  *   switches itself off an hour after it is turned on. Off, each entry point costs one settings check.
+ * - A light switching no longer makes the app re-check every light. The drivers still send every
+ *   packet, but tell the app only when a light's switch value actually changed (and which light).
+ *   The Master Switch keeps its member list in state, rebuilt only when membership can change
+ *   (lights created or updated, discovery finishing, the saved table changing, the Master Switch's
+ *   own refresh, Done, a member deleted); each update recounts the members' own switch values,
+ *   about 130 app method calls per light command down to a few. Master Switch commands work out
+ *   each light's capabilities once per command and look each light up once.
  *
  * 1.6.12 - much lighter on the hub when lights are switched:
  * - A light command no longer re-reads every light. Keeping the Master Switch's on/off and member
@@ -214,6 +221,7 @@ preferences {
 @Field static final Integer FIRMWARE_RESEND_DELAY_MS = 2500
 @Field static final Integer WIFI_CHECK_RESEND_DELAY_MS = 2500
 @Field static final Integer MASTER_RECONCILE_DEBOUNCE_MS = 500
+@Field static final String MASTER_SWITCH_DNI = "lifx-master-switch"
 // Delay before a refresh's infrared query follows its LightState query, scheduled rather than
 // slept so the command that asked for the refresh returns at once.
 @Field static final Integer REFRESH_INFRARED_DELAY_MS = 150
@@ -226,6 +234,9 @@ preferences {
 @Field Map curatedRowsThisRun = null
 @Field Map curatedIndexThisRun = null
 @Field List<Map> bulkRowsThisRun = null
+// The installed child for each control row, keyed by DNI, collected while bulkControlRows() walks
+// the children, so a Master Switch command does not look each light up again per pass.
+@Field Map bulkChildrenThisRun = null
 @Field Integer sequenceThisRun = null
 
 // The full worst-case discovery chain: validating, cloud/starting-lan, initial broadcast, fast
@@ -287,6 +298,7 @@ def updated() {
     configureStatusPolling(false)
     applyCurrentSchedules()
     configureTraceLoggingExpiry()
+    invalidateMasterMembers()
 }
 def uninstalled() {
     if (settings?.traceLogging) log.debug "TRACE uninstalled ${traceState()}"
@@ -2453,7 +2465,7 @@ void syncChildRuntimeAttributes(child, Map row, String driverType = "") {
 // ---------------- Fast aggregate / bulk control ----------------
 
 String fastGroupDni() {
-    return "lifx-master-switch"
+    return MASTER_SWITCH_DNI
 }
 
 String fastGroupLabel() {
@@ -2584,6 +2596,14 @@ String childDniForBulkRow(Map row) {
     return dni ?: childDniForRow(row)
 }
 
+// The installed child for a row from bulkControlRows(), from the children it already walked;
+// falls back to a lookup for a row it did not build.
+def bulkChildForRow(Map row) {
+    String dni = childDniForBulkRow(row)
+    def child = bulkChildrenThisRun != null ? bulkChildrenThisRun[dni] : null
+    return child ?: getChildDevice(dni)
+}
+
 List<Map> bulkControlRows() {
     // Authoritative source is the current installed child-device list, not atomicState.curatedRows.
     // This ensures LIFX MASTER SWITCH includes all installed lights, including devices added
@@ -2592,16 +2612,28 @@ List<Map> bulkControlRows() {
     // Built once per execution (see bulkRowsThisRun), with each row's sort key worked out once
     // before sorting rather than twice per comparison inside the comparator. Keys are already
     // normalised and never blank here, so plain string order is the same order compareUid() gave.
+    //
+    // 1.6.13: each row also carries its colour and colour-temperature capability, worked out once
+    // here instead of up to three times per light per command, and the child itself is kept (see
+    // bulkChildForRow()). The rows are copies (rowForManagedChild()), so these keys are never saved.
+    // The children are not sorted by name first any more: the rows are sorted by LAN UID below.
     if (bulkRowsThisRun != null) return bulkRowsThisRun
     List<Map> keyed = []
-    managedLifxLightChildren().each { child ->
+    Map childrenByDni = [:]
+    (getChildDevices() ?: []).each { child ->
+        if (!isManagedLifxLightChild(child)) return
         Map row = rowForManagedChild(child) as Map
         if (!row || !(row.ip ?: '').toString().trim()) return
         String key = lanUidForRow(row)
-        if (key) keyed << [key: key, row: row]
+        if (!key) return
+        row.colourCapableCached = rowIsColourCapable(row)
+        row.ctCapableCached = rowSupportsColorTemperature(row)
+        if (row.childDni) childrenByDni[row.childDni.toString()] = child
+        keyed << [key: key, row: row]
     }
     keyed.sort { a, b -> (a.key as String) <=> (b.key as String) }
     bulkRowsThisRun = keyed.collect { it.row as Map }
+    bulkChildrenThisRun = childrenByDni
     return bulkRowsThisRun
 }
 
@@ -2666,7 +2698,8 @@ def pollManagedChildSwitchStatus() {
     }
 
     atomicState.statusPollingResult = "Last on/off status poll sent to ${sent} child device${sent == 1 ? '' : 's'}${skipped ? "; skipped ${skipped} without IP" : ''}. Responses update child switch state as they arrive."
-    refreshMasterSwitchMembership()
+    // Recount only: membership changes go through refreshMasterSwitchMembership() where they happen.
+    updateMasterSwitchState()
 }
 
 Boolean backgroundMaintenanceEnabled() {
@@ -2803,32 +2836,61 @@ void resendWifiCheck() {
     atomicState.wifiCheckResult = "WiFi signal check resent to ${rows.size()} device${rows.size() == 1 ? '' : 's'} that hadn't responded yet."
 }
 
-// Membership changes (a light added, updated or deleted) and the Master Switch's own refresh both
-// land here. Before 1.6.12 this and groupChildRefresh() were two copies of the same full rebuild.
+// Membership changes (a light added, updated or deleted, discovery finishing) and the Master
+// Switch's own refresh land here: the member list is rebuilt from the installed children, then the
+// aggregate is recounted.
 void refreshMasterSwitchMembership(masterDevice = null) {
     if (settings?.traceLogging) log.debug "TRACE refreshMasterSwitchMembership ${traceState()}"
-    updateMasterSwitchState(masterDevice)
+    updateMasterSwitchState(masterDevice, true)
+}
+
+// The Master Switch's members: the DNIs of the installed LIFX lights it controls, kept in state.
+// Worked out here, and only here, by walking every child and checking it is a managed light with
+// an IP. This runs only when membership can change: refreshMasterSwitchMembership() (lights
+// created or updated, discovery finishing, polling), the Master Switch's own refresh, a member that
+// has disappeared, or after saveCuratedRows()/updated() drop the list (see invalidateMasterMembers()).
+List<String> rebuildMasterMembers(List children) {
+    List<String> members = []
+    (children ?: []).each { child ->
+        if (!isManagedLifxLightChild(child) || !masterMemberIsControllable(child)) return
+        String dni = child.deviceNetworkId?.toString()
+        if (dni) members << dni
+    }
+    members.sort()
+    state.masterMembers = members
+    return members
+}
+
+// Drops the cached member list so the next Master Switch update rebuilds it. A state key removal,
+// written with the rest of state at the end of the execution; nothing is walked here.
+void invalidateMasterMembers() {
+    if (state.masterMembers != null) state.remove("masterMembers")
 }
 
 // The one place the Master Switch's aggregate is worked out: switch (on when any member is on),
 // memberCount and onMemberCount.
 //
-// Cost per run: one getChildDevices() call and one cached switch value per light. It does not read
-// the saved device table, build control rows or sort anything (before 1.6.12 every light command
-// did all of that twice, once per light, with an atomicState read each time). Each of the three
-// attributes is sent only when its value actually changed, so a light command that leaves the
-// aggregate as it was sends the Master Switch nothing at all.
-void updateMasterSwitchState(masterDevice = null) {
-    if (settings?.traceLogging) log.debug "TRACE updateMasterSwitchState ${traceState()}"
+// Cost per run (1.6.13): one getChildDevices() call, one deviceNetworkId per child and one cached
+// switch value per member, against the member list kept in state. It does not touch the saved
+// device table, rows, UIDs or driver types: before 1.6.13 every run re-derived membership for every
+// light (about 130 app method calls per light command on an eleven-light fleet). A full recount of
+// the members' own switch values is used rather than adjusting onMemberCount from the change a
+// driver passes in, so the count can never drift from what the lights show. Each attribute is sent
+// only when its value actually changed.
+void updateMasterSwitchState(masterDevice = null, Boolean rebuildMembers = false) {
+    if (settings?.traceLogging) log.debug "TRACE updateMasterSwitchState rebuild=${rebuildMembers} ${traceState()}"
     List children = getChildDevices() ?: []
-    def dev = masterDevice ?: children.find { c -> c?.deviceNetworkId?.toString() == fastGroupDni() }
+    Map byDni = [:]
+    children.each { c -> String d = c?.deviceNetworkId?.toString(); if (d) byDni[d] = c }
+    def dev = masterDevice ?: byDni[MASTER_SWITCH_DNI]
     if (!dev) return
-    Integer total = 0
+    List<String> members = (rebuildMembers || state.masterMembers == null) ? rebuildMasterMembers(children) : (state.masterMembers as List<String>)
+    // A member deleted from the Devices page: rebuild once rather than count a light that is gone.
+    if (members.any { !byDni.containsKey(it) }) members = rebuildMasterMembers(children)
+    Integer total = members.size()
     Integer onCount = 0
-    children.each { child ->
-        if (!isManagedLifxLightChild(child) || !masterMemberIsControllable(child)) return
-        total++
-        try { if (child.currentValue('switch') == 'on') onCount++ } catch (Throwable t) { log.debug "child.currentValue(switch) failed: ${t.message}" }
+    members.each { dni ->
+        try { if (byDni[dni].currentValue('switch') == 'on') onCount++ } catch (Throwable t) { log.debug "child.currentValue(switch) failed: ${t.message}" }
     }
     // Level is not touched here - the Master Switch is a virtual aggregate with no physical
     // brightness of its own to refresh from the network, so a refresh should preserve whatever
@@ -2846,7 +2908,7 @@ void updateMasterSwitchState(masterDevice = null) {
 
 // Same membership rule bulkControlRows() applies (a light needs an IP and a LAN UID to be
 // commanded), without building the row: the IP is normally on the child's own data, and only a
-// light without one falls back to its saved row.
+// light without one falls back to its saved row. Used only when the member list is rebuilt.
 private Boolean masterMemberIsControllable(child) {
     if (childDataValue(child, "ip").trim()) return true
     Map row = rowForManagedChild(child)
@@ -2871,8 +2933,12 @@ private void sendMasterEventIfChanged(dev, String name, value) {
 // scheduled was a full fleet rebuild that had to be kept from running twice. The update is now a
 // read of one cached value per light that sends nothing unless something changed, so a duplicate
 // run that slips through costs almost nothing and needs no guard.
-void requestMasterStateReconciliation() {
-    if (settings?.traceLogging) log.debug "TRACE requestMasterStateReconciliation ${traceState()}"
+//
+// 1.6.13 drivers call this only when a light's switch value actually changed, and pass that change
+// ([dni:, switch:]); it is used for tracing only, since the update recounts the members (see
+// updateMasterSwitchState()). The no-argument form stays for older drivers and the app's own calls.
+void requestMasterStateReconciliation(Map change = null) {
+    if (settings?.traceLogging) log.debug "TRACE requestMasterStateReconciliation dni=${change?.dni} sw=${change?.switch} ${traceState()}"
     runInMillis(MASTER_RECONCILE_DEBOUNCE_MS, "reconcileMasterSwitchState", [overwrite: true])
 }
 
@@ -2965,7 +3031,7 @@ void groupChildSetColorTemperature(device, temperature = 3000, duration = 0) {
 
 void groupChildRefresh(device) {
     if (settings?.traceLogging) log.debug "TRACE groupChildRefresh dni=${device?.deviceNetworkId} ${traceState()}"
-    updateMasterSwitchState(device)
+    updateMasterSwitchState(device, true)
 }
 
 private void runColorEffectGroup(String baseColorName, String targetColorName, Integer periodMs, Integer waveform, Integer baseBrightness, Integer targetBrightness) {
@@ -2977,7 +3043,7 @@ private void runColorEffectGroup(String baseColorName, String targetColorName, I
     if (!rows) return
     rows.eachWithIndex { item, idx ->
         Map row = item as Map
-        def child = getChildDevice(childDniForBulkRow(row))
+        def child = bulkChildForRow(row)
         runColorEffect(row, child, baseColorName, targetColorName, periodMs, waveform, baseBrightness, targetBrightness)
         // Two packets per bulb (colour + waveform) - paced the same as the other bulk-fleet
         // commands to stay within Hubitat's outbound command rate limit.
@@ -3029,7 +3095,7 @@ void sendBulkSetPower(Integer power, Integer durationMs = 0) {
         // time it's powered back on. Only touches rows actually mid-effect - everything else in
         // this bulk-off pass is completely unaffected.
         rows.each { row ->
-            def child = getChildDevice(childDniForBulkRow(row as Map))
+            def child = bulkChildForRow(row as Map)
             if (child && (child.getDataValue("effectActive") ?: "false") == "true") {
                 Integer resetLevel = deviceDefaultLevel(child)
                 Integer resetKelvin = deviceDefaultKelvin(child)
@@ -3060,7 +3126,7 @@ void sendBulkSetPower(Integer power, Integer durationMs = 0) {
     // cycle via the Master Switch.
     String sw = (power ?: 0) > 0 ? "on" : "off"
     rows.each { row ->
-        def child = getChildDevice(childDniForBulkRow(row as Map))
+        def child = bulkChildForRow(row as Map)
         if (child) {
             try { child.sendEvent(name: "switch", value: sw) } catch (Throwable t) { log.debug "sendEvent(switch) failed: ${t.message}" }
         }
@@ -3078,7 +3144,7 @@ void sendBulkSetLevel(Integer level, Integer durationMs = 0) {
     // makes Google dimming look like a colour/hue change.
     rows.each { item ->
         Map row = item as Map
-        def child = getChildDevice(childDniForBulkRow(row))
+        def child = bulkChildForRow(row)
         // See childSetLevel()/deviceDefaultLevel(): a real SET_COLOR cancels a running effect, so
         // clear the flag or a later Off would wrongly think one is still active. Also means this
         // row's cached hue/saturation/colorTemperature (frozen at the effect's base colour) can't be
@@ -3125,7 +3191,7 @@ void sendBulkSetLevel(Integer level, Integer durationMs = 0) {
         }
     }
     rows.each { row ->
-        def child = getChildDevice(childDniForBulkRow(row as Map))
+        def child = bulkChildForRow(row as Map)
         if (child) {
             try {
                 child.sendEvent(name: "level", value: level)
@@ -3155,6 +3221,7 @@ private void sendPowerOnIfNeeded(Map row, child, Integer durationMs = 0) {
 
 Boolean rowIsColourCapable(Map row) {
     if (!row) return false
+    if (row.colourCapableCached != null) return row.colourCapableCached as Boolean
     if (truthy(row.hasColor)) return true
     String driver = (row.childDriver ?: driverTypeForRow(row)).toString().toLowerCase()
     String cap = (row.capability ?: '').toString().toLowerCase()
@@ -3168,6 +3235,7 @@ Boolean rowIsColourCapable(Map row) {
 // false only for pure Mono White, which declares no ColorTemperature attribute/capability.
 Boolean rowSupportsColorTemperature(Map row) {
     if (!row) return false
+    if (row.ctCapableCached != null) return row.ctCapableCached as Boolean
     if (rowIsColourCapable(row)) return true
     String driver = (row.childDriver ?: driverTypeForRow(row)).toString().toLowerCase()
     String cap = (row.capability ?: '').toString().toLowerCase()
@@ -3181,7 +3249,7 @@ void sendBulkSetColorOrLevel(Integer hue100, Integer sat100, Integer level, Inte
     if (!rows) return
     rows.each { item ->
         Map row = item as Map
-        def child = getChildDevice(childDniForBulkRow(row))
+        def child = bulkChildForRow(row)
         // See childSetColor(): a real SET_COLOR (sent below) cancels any running effect on this row.
         effectActiveAndClear(child)
         // Level is independent of colour and must be preserved per-bulb, not forced to a single
@@ -3237,7 +3305,7 @@ void sendBulkSetColorTemperature(Integer kelvin, Integer level = 75, Integer dur
     if (!rows) return
     rows.each { item ->
         Map row = item as Map
-        def child = getChildDevice(childDniForBulkRow(row))
+        def child = bulkChildForRow(row)
         // See childSetColorTemperature(): a real SET_COLOR (sent below) cancels any running effect.
         effectActiveAndClear(child)
         // Same principle as sendBulkSetColorOrLevel(): preserve each bulb's own current level
@@ -3307,6 +3375,9 @@ void saveCuratedRows(Map curated) {
     curatedRowsThisRun = null
     curatedIndexThisRun = null
     bulkRowsThisRun = null
+    bulkChildrenThisRun = null
+    // A light's IP can come or go with the table, which can change Master Switch membership.
+    invalidateMasterMembers()
 }
 
 // The saved device table, read from atomicState once per execution (see curatedRowsThisRun).
