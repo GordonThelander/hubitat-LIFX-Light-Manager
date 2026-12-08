@@ -10,8 +10,8 @@
  *   restart; the restart dropped its pending steps and it stayed "validating" until the next run.
  *   Upgraded installs move to the new times by themselves on the first scheduled job or page view
  *   after the upgrade (a job that fires at its old 05:00 or 05:15 time skips that one run).
- * - A Discovery that is still marked running when the hub starts, or that has made no progress
- *   for 10 minutes, is reset to idle (saved lights, child devices and settings are kept). Checked
+ * - A Discovery that is still marked running when the hub starts, or that started more than
+ *   10 minutes ago, is reset to idle (saved lights, child devices and settings are kept). Checked
  *   on hub start (one systemStart subscription, once a day), on the main page and when a new
  *   Discovery starts.
  * - Advanced > Troubleshooting: "Enable trace logging" writes one debug line per app execution
@@ -437,7 +437,7 @@ def mainPage(params = null) {
     initialiseState()
     ensureCurrentSchedules()
     // A run stuck as "running" would otherwise keep this page refreshing every 3 seconds forever.
-    recoverAbandonedDiscovery("no progress for over 10 minutes")
+    recoverAbandonedDiscovery("started over 10 minutes ago")
     Boolean advanced = atomicState.showAdvanced == true
 
     // Auto-refresh only while discovery is running. Leaving refresh on permanently makes
@@ -707,7 +707,7 @@ void startCombinedDiscovery() {
     // state from the first invocation mid-flight, making every row look unconfirmed and falling
     // through to a full rediscovery even though nothing actually failed to respond.
     if (settings?.traceLogging) log.debug "TRACE startCombinedDiscovery ${traceState()}"
-    recoverAbandonedDiscovery("no progress for over 10 minutes")
+    recoverAbandonedDiscovery("started over 10 minutes ago")
     if (isDiscoveryRunning()) {
         log.info "Discovery already running - ignoring duplicate start request"
         return
@@ -2847,7 +2847,7 @@ void refreshMasterSwitchMembership(masterDevice = null) {
 // The Master Switch's members: the DNIs of the installed LIFX lights it controls, kept in state.
 // Worked out here, and only here, by walking every child and checking it is a managed light with
 // an IP. This runs only when membership can change: refreshMasterSwitchMembership() (lights
-// created or updated, discovery finishing, polling), the Master Switch's own refresh, a member that
+// created or updated, discovery finishing), the Master Switch's own refresh, a member that
 // has disappeared, or after saveCuratedRows()/updated() drop the list (see invalidateMasterMembers()).
 List<String> rebuildMasterMembers(List children) {
     List<String> members = []

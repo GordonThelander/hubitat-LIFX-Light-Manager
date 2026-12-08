@@ -2,7 +2,7 @@
  * LIFX Local Plus Colour
  * Namespace: Hubitat Integrations
  * Version: 1.5.9
- * Parent app: LIFX Light Manager 1.6.9+
+ * Parent app: LIFX Light Manager 1.6.13+ (install the app first)
  * Full version history: see git log and the README.
  * Google Home compatibility notes:
  * - Exposes only standard Hubitat light capabilities for this device type.

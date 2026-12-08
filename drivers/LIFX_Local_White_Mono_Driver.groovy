@@ -2,7 +2,7 @@
  * LIFX Local White Mono
  * Namespace: Hubitat Integrations
  * Version: 1.5.8
- * Parent app: LIFX Light Manager 1.6.9+
+ * Parent app: LIFX Light Manager 1.6.13+ (install the app first)
  * Full version history: see git log and the README. No colour temperature default here - this
  * device has no ColorTemperature capability at all.
  * Google Home compatibility notes:
