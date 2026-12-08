@@ -1,7 +1,22 @@
 /*
  * LIFX Light Manager
  * Namespace: Hubitat Integrations
- * Version: 1.6.12
+ * Version: 1.6.13
+ *
+ * 1.6.13 - background Discovery no longer runs at the moment the hub restarts, and recovers if it
+ *   is interrupted; a trace logging switch for troubleshooting; the lights' debug logging works:
+ * - Background maintenance now runs Discovery at 03:40, the WiFi check at 03:55 and the firmware
+ *   check at 04:15, clear of 04:45-05:20. Discovery used to start at 05:00, the minute many hubs
+ *   restart; the restart dropped its pending steps and it stayed "validating" until the next run.
+ *   Upgraded installs move to the new times by themselves on the first scheduled job or page view
+ *   after the upgrade (a job that fires at its old 05:00 or 05:15 time skips that one run).
+ * - A Discovery that is still marked running when the hub starts, or that has made no progress
+ *   for 10 minutes, is reset to idle (saved lights, child devices and settings are kept). Checked
+ *   on hub start (one systemStart subscription, once a day), on the main page and when a new
+ *   Discovery starts.
+ * - Advanced > Troubleshooting: "Enable trace logging" writes one debug line per app execution
+ *   (scheduled steps, light commands, LAN responses, page views) with the discovery state. It
+ *   switches itself off an hour after it is turned on. Off, each entry point costs one settings check.
  *
  * 1.6.12 - much lighter on the hub when lights are switched:
  * - A light command no longer re-reads every light. Keeping the Master Switch's on/off and member
@@ -90,7 +105,7 @@ preferences {
 
 // Shown as the main page's subtitle (see mainPage()) so the running app's version is visible
 // without opening the code editor. Bump alongside the header comment above on every release.
-@Field static final String APP_VERSION = "1.6.12"
+@Field static final String APP_VERSION = "1.6.13"
 
 @Field static final Integer LIFX_PORT = 56700
 
@@ -229,18 +244,40 @@ preferences {
     "resendValidationProbe", "finishValidationProbe", "broadcastPulse", "processSweepBatch"
 ].asImmutable()
 
-// Background maintenance jobs run once daily. Firmware, Discovery and WiFi are staggered at
-// 04:15, 05:00 and 05:15 rather than firing together, since discovery alone can legitimately take
+// Background maintenance jobs run once daily. Discovery, WiFi and firmware are staggered at
+// 03:40, 03:55 and 04:15 rather than firing together, since discovery alone can legitimately take
 // several minutes worst-case (see STALE_RUN_THRESHOLD_MS above). Starting another check during
 // discovery would add to the same outbound command budget discovery is already using.
+//
+// 1.6.13: none of them may run between 04:45 and 05:20. Hubitat hubs are commonly set to restart
+// themselves around 05:00, and a restart drops pending runInMillis() steps. Discovery used to start
+// at 05:00 exactly; its chain of runInMillis() steps was lost in the restart and the app stayed
+// "validating" until the next run. The WiFi check (05:15) moved out of the window too.
 @Field static final List<String> BACKGROUND_MAINTENANCE_JOBS = [
     "scheduledBackgroundDiscovery", "scheduledBackgroundFirmwareCheck", "scheduledBackgroundWifiCheck"
 ].asImmutable()
+@Field static final String DISCOVERY_CRON = "0 40 3 * * ?"
+@Field static final String WIFI_CHECK_CRON = "0 55 3 * * ?"
+@Field static final String FIRMWARE_CHECK_CRON = "0 15 4 * * ?"
+
+// Saving new app code does not run updated(), so an upgraded install keeps the cron times and
+// subscriptions its old code set up. Each scheduled entry point (and the main page) compares this
+// marker with the one stored in state and, when it differs, re-applies the schedules and the
+// hub-restart subscription once (see ensureCurrentSchedules()). Change it whenever the schedules
+// or subscriptions change; leave it alone for releases that do not touch them.
+@Field static final String SCHEDULE_LAYOUT = "1.6.13"
+
+// Trace logging switches itself off this long after it is turned on.
+@Field static final Integer TRACE_LOGGING_SECONDS = 3600
 
 // ---------------- Hubitat lifecycle ----------------
 
-def installed() { initialiseState() }
+def installed() {
+    if (settings?.traceLogging) log.debug "TRACE installed ${traceState()}"
+    initialiseState()
+}
 def updated() {
+    if (settings?.traceLogging) log.debug "TRACE updated ${traceState()}"
     initialiseState()
     // Advanced starts hidden on every visit, not just first install - updated() runs before
     // appButtonHandler() for the same click, so if this click was the Advanced button itself,
@@ -248,11 +285,116 @@ def updated() {
     atomicState.showAdvanced = false
     handleDiscoveryButtonFallback()
     configureStatusPolling(false)
-    configureBackgroundMaintenance(false)
+    applyCurrentSchedules()
+    configureTraceLoggingExpiry()
 }
-def uninstalled() { unschedule() }
+def uninstalled() {
+    if (settings?.traceLogging) log.debug "TRACE uninstalled ${traceState()}"
+    unschedule()
+}
+
+// ---------------- Schedules after an upgrade, hub restarts and trace logging ----------------
+
+// Re-applies the background maintenance schedules and the hub-restart subscription, and records
+// that this install now runs the current layout.
+void applyCurrentSchedules() {
+    configureBackgroundMaintenance(false)
+    subscribeToHubRestart()
+    state.scheduleLayout = SCHEDULE_LAYOUT
+}
+
+// Called at the top of every scheduled maintenance job, the status poll and the main page. Normally
+// one comparison against state that the execution has already loaded, so it costs nothing. Only the
+// first run after an upgrade differs: it re-applies the schedules once and returns true, so a job
+// that fired at its old time (inside the hub's restart window) can skip that run.
+Boolean ensureCurrentSchedules() {
+    if (state.scheduleLayout == SCHEDULE_LAYOUT) return false
+    log.info "LIFX Light Manager ${APP_VERSION}: applying the current background schedule after an upgrade"
+    applyCurrentSchedules()
+    return true
+}
+
+// One subscription, fired once each time the hub starts (normally once a day). This app has no
+// other subscriptions, so the bare unsubscribe() only stops a duplicate of this one.
+void subscribeToHubRestart() {
+    try {
+        unsubscribe()
+        subscribe(location, "systemStart", "hubRestartHandler")
+    } catch (Throwable t) { log.warn "Could not subscribe to hub restarts: ${t.message}" }
+}
+
+// Runs once per hub start. Reads the discovery status and, if trace logging is on, its expiry time.
+@SuppressWarnings("unused")
+void hubRestartHandler(evt) {
+    if (settings?.traceLogging) log.debug "TRACE hubRestartHandler ${traceState()}"
+    ensureCurrentSchedules()
+    // A restart drops every pending runInMillis() step, so a discovery that was running when the hub
+    // went down can never move on, however recently it started.
+    recoverAbandonedDiscovery("the hub restarted", true)
+    // The trace logging off-timer is a runIn() and may be lost the same way.
+    if (settings?.traceLogging) {
+        Long expiresAt = (state.traceExpiresAt ?: 0L) as Long
+        if (!expiresAt || now() >= expiresAt) {
+            traceLoggingOff()
+        } else {
+            runIn(Math.max(1L, (expiresAt - now()).intdiv(1000L) as Long) as Integer, "traceLoggingOff")
+        }
+    }
+}
+
+// A discovery is abandoned when its status still says running but nothing will move it on: the
+// hub restarted (force), or it started more than STALE_RUN_THRESHOLD_MS (10 minutes) ago, well past
+// the longest real run. Puts discovery back to idle the way stopLocator() does: its own timers are
+// cancelled and the saved device table, child devices and settings are left as they are; the next
+// Discovery re-checks every light. Returns true when it reset something.
+Boolean recoverAbandonedDiscovery(String reason, Boolean force = false) {
+    if (!isDiscoveryRunning()) return false
+    if (!force && !isDiscoveryRunStale()) return false
+    log.warn "Discovery run ${atomicState.discoveryRunId ?: 0} was interrupted (${reason}) while '${atomicState.status}'; reset to idle"
+    cancelDiscoveryJobs()
+    state.sweepQueue = []
+    updateMatchStats()
+    atomicState.status = "idle"
+    atomicState.phase = "Idle - the last Discovery was interrupted (${reason}) and was reset"
+    atomicState.curatedReady = true
+    configureStatusPolling(false)
+    return true
+}
+
+// Starts the one-hour off-timer when trace logging is turned on, and clears it when it is turned
+// off. updated() also runs for other submissions, so a timer already running is left alone rather
+// than pushed back an hour each time.
+void configureTraceLoggingExpiry() {
+    if (settings?.traceLogging) {
+        Long expiresAt = (state.traceExpiresAt ?: 0L) as Long
+        if (!expiresAt || now() >= expiresAt) {
+            state.traceExpiresAt = now() + (TRACE_LOGGING_SECONDS * 1000L)
+            runIn(TRACE_LOGGING_SECONDS, "traceLoggingOff")
+            log.info "Trace logging on for the next hour"
+        }
+    } else if (state.traceExpiresAt != null) {
+        state.remove("traceExpiresAt")
+        try { unschedule("traceLoggingOff") } catch (Throwable t) { log.debug "unschedule(traceLoggingOff) failed: ${t.message}" }
+    }
+}
+
+@SuppressWarnings("unused")
+void traceLoggingOff() {
+    app.updateSetting("traceLogging", [value: "false", type: "bool"])
+    state.remove("traceExpiresAt")
+    log.info "Trace logging expired after an hour and has been switched off"
+}
+
+// The discovery state each trace line carries. Only ever called from inside an
+// "if (settings?.traceLogging)" guard, so none of these reads happen while tracing is off.
+String traceState() {
+    String ph = (atomicState.phase ?: "").toString()
+    if (ph.length() > 30) ph = ph.substring(0, 30)
+    return "run=${atomicState.discoveryRunId ?: 0} st=${atomicState.status} ph='${ph}' q=${(state.sweepQueue ?: []).size()}"
+}
 
 def appButtonHandler(String btn) {
+    if (settings?.traceLogging) log.debug "TRACE appButtonHandler btn=${btn} ${traceState()}"
     if (btn == "discoverBtn") startCombinedDiscovery()
     if (btn == "createSelectedChildrenBtn") createOrUpdateSelectedChildDevicesFromCurated()
     if (btn == "createAllChildrenBtn") createOrUpdateAllChildDevicesFromCurated()
@@ -279,7 +421,11 @@ void handleDiscoveryButtonFallback() {
 }
 
 def mainPage(params = null) {
+    if (settings?.traceLogging) log.debug "TRACE mainPage ${traceState()}"
     initialiseState()
+    ensureCurrentSchedules()
+    // A run stuck as "running" would otherwise keep this page refreshing every 3 seconds forever.
+    recoverAbandonedDiscovery("no progress for over 10 minutes")
     Boolean advanced = atomicState.showAdvanced == true
 
     // Auto-refresh only while discovery is running. Leaving refresh on permanently makes
@@ -433,7 +579,7 @@ void renderMainPageContent(Boolean advanced) {
             if (atomicState.wifiCheckResult) { paragraph atomicState.wifiCheckResult; atomicState.wifiCheckResult = "" }
         }
         section("<b>Background maintenance</b>") {
-            paragraph "Keeps your light list up to date with one automatic Discovery each day at 05:00. You can still press Discovery whenever you add a light or change your network. Firmware and WiFi checks also run once a day. On by default."
+            paragraph "Keeps your light list up to date with one automatic Discovery each day at 03:40. You can still press Discovery whenever you add a light or change your network. Firmware and WiFi checks also run once a day. On by default."
             input "backgroundMaintenanceOn", "bool",
                 title: "Enable background maintenance",
                 defaultValue: true,
@@ -441,6 +587,13 @@ void renderMainPageContent(Boolean advanced) {
                 submitOnChange: true
             input "applyBackgroundMaintenanceBtn", "button", title: "Apply background maintenance settings", submitOnChange: true
             if (atomicState.backgroundMaintenanceResult) { paragraph atomicState.backgroundMaintenanceResult; atomicState.backgroundMaintenanceResult = "" }
+        }
+        section("<b>Troubleshooting</b>") {
+            paragraph "Trace logging writes a debug line each time the app runs (every scheduled step, light command, LAN response and page view), with the discovery state at that moment. Leave it off unless you are chasing a problem. It turns itself off an hour after you press Done."
+            input "traceLogging", "bool",
+                title: "Enable trace logging (deep troubleshooting)",
+                defaultValue: false,
+                required: false
         }
         section("<b>Breathe / Pulse colour effects</b>") {
             paragraph "Trigger breathe(baseColour, targetColour, speedSeconds, baseBrightness, targetBrightness) or pulse(same) as a Custom Action on any colour-capable bulb or the Master Switch - each rule types its own values (Rule Machine has no dropdown support for custom command parameters). Only the first two are required. Valid colour names: Soft White, White, Daylight, Warm White, Red, Orange, Yellow, Green, Blue, Purple, Pink (case-insensitive). Speed is a plain number of seconds (e.g. 6), leave blank for the default (3.5s breathe, 0.8s pulse). Brightness is 0-100%, leave blank for full brightness. Both run until stopped by a later command (setColor/on/off). Wide hue swings (e.g. green to red) can look choppy rather than smooth - narrower hue gaps or saturation-based pairs (e.g. White to Blue) fade more gently."
@@ -541,7 +694,9 @@ void startCombinedDiscovery() {
     // this guard, the second invocation would reset validationStartedAt and the in-flight probe
     // state from the first invocation mid-flight, making every row look unconfirmed and falling
     // through to a full rediscovery even though nothing actually failed to respond.
-    if (isDiscoveryRunning() && !isDiscoveryRunStale()) {
+    if (settings?.traceLogging) log.debug "TRACE startCombinedDiscovery ${traceState()}"
+    recoverAbandonedDiscovery("no progress for over 10 minutes")
+    if (isDiscoveryRunning()) {
         log.info "Discovery already running - ignoring duplicate start request"
         return
     }
@@ -585,6 +740,7 @@ void startCombinedDiscovery() {
 // Called via runInMillis() from startCombinedDiscovery(), not directly.
 @SuppressWarnings("unused")
 void startValidationProbe() {
+    if (settings?.traceLogging) log.debug "TRACE startValidationProbe ${traceState()}"
     Map curated = atomicState.curatedRows ?: [:]
     List<String> knownIps = curated.values()
         .collect { (it as Map)?.ip?.toString()?.trim() }
@@ -605,6 +761,7 @@ void startValidationProbe() {
 
 @SuppressWarnings("unused")
 void resendValidationProbe() {
+    if (settings?.traceLogging) log.debug "TRACE resendValidationProbe ${traceState()}"
     if ((atomicState.status ?: "") != "validating") return
     Integer myRunId = (atomicState.discoveryRunId ?: 0) as Integer
     List<String> ips = (state.validationIps ?: []) as List<String>
@@ -620,6 +777,7 @@ void resendValidationProbe() {
 
 @SuppressWarnings("unused")
 void finishValidationProbe() {
+    if (settings?.traceLogging) log.debug "TRACE finishValidationProbe ${traceState()}"
     if ((atomicState.status ?: "") != "validating") return
     clearUnconfirmedLanDiscoveryFields()
     beginFullLanRediscoveryCycle()
@@ -637,6 +795,7 @@ Boolean allValidationIpsConfirmed(List<String> ips) {
 }
 
 void beginFullLanRediscoveryCycle() {
+    if (settings?.traceLogging) log.debug "TRACE beginFullLanRediscoveryCycle ${traceState()}"
     atomicState.status = "cloud"
     atomicState.phase = "Network Discovery in progress - this typically takes 2-3 minutes, and can take longer the first time or after Clear saved discovery data, please wait for it to complete"
     atomicState.cloudStatus = "retrieving"
@@ -683,6 +842,7 @@ void clearUnconfirmedLanDiscoveryFields() {
 }
 
 void startLanDiscovery() {
+    if (settings?.traceLogging) log.debug "TRACE startLanDiscovery ${traceState()}"
     cancelDiscoveryJobs()
     atomicState.records = [:]
     atomicState.byIp = [:]
@@ -905,10 +1065,12 @@ void fetchCloudLights(Boolean cloudOnly) {
 // one-packet-per-candidate-address cost, so it's worth giving it a much longer, more patient
 // run before falling back to the expensive full sweep - see broadcastPulse() for pacing.
 void startInitialBroadcast() {
+    if (settings?.traceLogging) log.debug "TRACE startInitialBroadcast ${traceState()}"
     startBroadcastPhase("initial", "Initial broadcast discovery (up to 45 seconds)", BROADCAST_DURATION_MS)
 }
 
 void startSecondBroadcast() {
+    if (settings?.traceLogging) log.debug "TRACE startSecondBroadcast ${traceState()}"
     if (allExpectedFound()) {
         finishLocator("Discovery completed - all expected cloud devices have LAN IPs")
         return
@@ -917,6 +1079,7 @@ void startSecondBroadcast() {
 }
 
 void startBroadcastPhase(String stage, String phaseText, Long durationMs) {
+    if (settings?.traceLogging) log.debug "TRACE startBroadcastPhase stage=${stage} ${traceState()}"
     atomicState.status = "broadcast"
     atomicState.broadcastStage = stage
     atomicState.phase = phaseText
@@ -926,6 +1089,7 @@ void startBroadcastPhase(String stage, String phaseText, Long durationMs) {
 
 @SuppressWarnings("unused")
 void broadcastPulse() {
+    if (settings?.traceLogging) log.debug "TRACE broadcastPulse ${traceState()}"
     if ((atomicState.status ?: "") != "broadcast") return
     Integer myRunId = (atomicState.discoveryRunId ?: 0) as Integer
 
@@ -970,6 +1134,7 @@ void broadcastPulse() {
 }
 
 void startRetrySweep(Integer pass) {
+    if (settings?.traceLogging) log.debug "TRACE startRetrySweep pass=${pass} ${traceState()}"
     if (allExpectedFound()) {
         finishLocator("Discovery completed - all expected cloud devices have LAN IPs")
         return
@@ -978,6 +1143,7 @@ void startRetrySweep(Integer pass) {
 }
 
 void startSlowSweep() {
+    if (settings?.traceLogging) log.debug "TRACE startSlowSweep ${traceState()}"
     if (allExpectedFound()) {
         finishLocator("Discovery completed - all expected cloud devices have LAN IPs")
         return
@@ -986,6 +1152,7 @@ void startSlowSweep() {
 }
 
 void startSweepPhase(String kind, Integer pass, Integer pauseMs, String after) {
+    if (settings?.traceLogging) log.debug "TRACE startSweepPhase kind=${kind} pass=${pass} ${traceState()}"
     if (allExpectedFound()) {
         finishLocator("Discovery completed - all expected cloud devices have LAN IPs")
         return
@@ -1042,6 +1209,7 @@ void startSweepPhase(String kind, Integer pass, Integer pauseMs, String after) {
 
 @SuppressWarnings("unused")
 void processSweepBatch() {
+    if (settings?.traceLogging) log.debug "TRACE processSweepBatch ${traceState()}"
     if ((atomicState.status ?: "") != "sweep") return
     Integer myRunId = (atomicState.discoveryRunId ?: 0) as Integer
 
@@ -1103,6 +1271,7 @@ Boolean isIpAlreadyMatchedToCloud(String ip) {
 }
 
 void finishLocator(String reason) {
+    if (settings?.traceLogging) log.debug "TRACE finishLocator reason=${reason} ${traceState()}"
     cancelDiscoveryJobs()
     state.sweepQueue = []
     updateMatchStats()
@@ -1114,6 +1283,7 @@ void finishLocator(String reason) {
 }
 
 void stopLocator() {
+    if (settings?.traceLogging) log.debug "TRACE stopLocator ${traceState()}"
     cancelDiscoveryJobs()
     if ((atomicState.status ?: "idle") in ["validating", "cloud", "broadcast", "sweep"]) {
         updateMatchStats()
@@ -1270,6 +1440,7 @@ String normaliseCloudId(value) {
 
 @SuppressWarnings("unused")
 def parseLifx(response) {
+    if (settings?.traceLogging) log.debug "TRACE parseLifx ${traceState()}"
     Map parsed = parseLifxResponse(response)
     if (!parsed || parsed.error) {
         Map stats = atomicState.stats ?: emptyStats()
@@ -1509,6 +1680,7 @@ def parseLifx(response) {
 }
 
 Map parseLifxResponse(response) {
+    if (settings?.traceLogging) log.debug "TRACE parseLifxResponse ${traceState()}"
     try {
         Map params = parseDeviceParams(response.description)
         String payloadHex = params.payload ?: ""
@@ -2464,6 +2636,8 @@ void configureStatusPolling(Boolean showResult = true) {
 
 @SuppressWarnings("unused")
 def pollManagedChildSwitchStatus() {
+    if (settings?.traceLogging) log.debug "TRACE pollManagedChildSwitchStatus ${traceState()}"
+    ensureCurrentSchedules()
     if (!statusPollingEnabled()) {
         try { unschedule("pollManagedChildSwitchStatus") } catch (Throwable t) { log.debug "unschedule(...) failed: ${t.message}" }
         return
@@ -2511,14 +2685,14 @@ void configureBackgroundMaintenance(Boolean showResult = true) {
     }
 
     try {
-        // Discovery now runs once daily to prevent the repeated HubAction queue pressure observed
-        // from hourly discovery. Firmware and WiFi remain 15 minutes apart at their existing daily
-        // production times. A side-by-side dev 1.6.10 instance also discovers at 05:00, so do not
-        // enable background maintenance on both instances against the same physical fleet.
-        schedule("0 0 5 * * ?", "scheduledBackgroundDiscovery")
-        schedule("0 15 4 * * ?", "scheduledBackgroundFirmwareCheck")
-        schedule("0 15 5 * * ?", "scheduledBackgroundWifiCheck")
-        atomicState.backgroundMaintenanceResult = "Background maintenance enabled: Discovery daily at 05:00, firmware check daily at 04:15, WiFi signal check daily at 05:15."
+        // Discovery runs once daily to prevent the repeated HubAction queue pressure observed from
+        // hourly discovery. Nothing runs between 04:45 and 05:20, when hubs commonly restart (see
+        // DISCOVERY_CRON). Do not enable background maintenance on two instances of this app against
+        // the same physical fleet.
+        schedule(DISCOVERY_CRON, "scheduledBackgroundDiscovery")
+        schedule(WIFI_CHECK_CRON, "scheduledBackgroundWifiCheck")
+        schedule(FIRMWARE_CHECK_CRON, "scheduledBackgroundFirmwareCheck")
+        atomicState.backgroundMaintenanceResult = "Background maintenance enabled: Discovery daily at 03:40, WiFi signal check daily at 03:55, firmware check daily at 04:15."
     } catch (Throwable t) {
         atomicState.backgroundMaintenanceResult = "Background maintenance could not be scheduled: ${html(safeMessage(t.message))}"
         log.warn atomicState.backgroundMaintenanceResult
@@ -2527,6 +2701,10 @@ void configureBackgroundMaintenance(Boolean showResult = true) {
 
 @SuppressWarnings("unused")
 void scheduledBackgroundDiscovery() {
+    if (settings?.traceLogging) log.debug "TRACE scheduledBackgroundDiscovery ${traceState()}"
+    // First run after an upgrade fired at the old 05:00 time, inside the restart window: move the
+    // schedule and skip this run; the next one is at 03:40.
+    if (ensureCurrentSchedules()) return
     if (!backgroundMaintenanceEnabled()) { try { unschedule("scheduledBackgroundDiscovery") } catch (Throwable t) { log.debug "unschedule(...) failed: ${t.message}" }; return }
     // startCombinedDiscovery() already guards against overlapping a still-in-progress run (manual
     // or otherwise), so this is safe to fire unconditionally on the schedule.
@@ -2535,12 +2713,18 @@ void scheduledBackgroundDiscovery() {
 
 @SuppressWarnings("unused")
 void scheduledBackgroundFirmwareCheck() {
+    if (settings?.traceLogging) log.debug "TRACE scheduledBackgroundFirmwareCheck ${traceState()}"
+    // 04:15 is outside the restart window, so this run goes ahead after re-applying the schedule.
+    ensureCurrentSchedules()
     if (!backgroundMaintenanceEnabled()) { try { unschedule("scheduledBackgroundFirmwareCheck") } catch (Throwable t) { log.debug "unschedule(...) failed: ${t.message}" }; return }
     checkDeviceFirmware()
 }
 
 @SuppressWarnings("unused")
 void scheduledBackgroundWifiCheck() {
+    if (settings?.traceLogging) log.debug "TRACE scheduledBackgroundWifiCheck ${traceState()}"
+    // First run after an upgrade fired at the old 05:15 time: move the schedule and skip this run.
+    if (ensureCurrentSchedules()) return
     if (!backgroundMaintenanceEnabled()) { try { unschedule("scheduledBackgroundWifiCheck") } catch (Throwable t) { log.debug "unschedule(...) failed: ${t.message}" }; return }
     checkWifiSignal()
 }
@@ -2572,6 +2756,7 @@ void checkDeviceFirmware() {
 
 @SuppressWarnings("unused")
 void resendFirmwareCheck() {
+    if (settings?.traceLogging) log.debug "TRACE resendFirmwareCheck ${traceState()}"
     Long startedAt = (atomicState.firmwareCheckStartedAt ?: 0L) as Long
     List<Map> rows = (atomicState.curatedRows ?: [:]).values().collect { it as Map }
         .findAll { (it.ip ?: '').toString().trim() && ((it.firmwareCheckedAt ?: 0L) as Long) < startedAt }
@@ -2606,6 +2791,7 @@ void checkWifiSignal() {
 
 @SuppressWarnings("unused")
 void resendWifiCheck() {
+    if (settings?.traceLogging) log.debug "TRACE resendWifiCheck ${traceState()}"
     Long startedAt = (atomicState.wifiCheckStartedAt ?: 0L) as Long
     List<Map> rows = (atomicState.curatedRows ?: [:]).values().collect { it as Map }
         .findAll { (it.ip ?: '').toString().trim() && ((it.wifiCheckedAt ?: 0L) as Long) < startedAt }
@@ -2620,6 +2806,7 @@ void resendWifiCheck() {
 // Membership changes (a light added, updated or deleted) and the Master Switch's own refresh both
 // land here. Before 1.6.12 this and groupChildRefresh() were two copies of the same full rebuild.
 void refreshMasterSwitchMembership(masterDevice = null) {
+    if (settings?.traceLogging) log.debug "TRACE refreshMasterSwitchMembership ${traceState()}"
     updateMasterSwitchState(masterDevice)
 }
 
@@ -2632,6 +2819,7 @@ void refreshMasterSwitchMembership(masterDevice = null) {
 // attributes is sent only when its value actually changed, so a light command that leaves the
 // aggregate as it was sends the Master Switch nothing at all.
 void updateMasterSwitchState(masterDevice = null) {
+    if (settings?.traceLogging) log.debug "TRACE updateMasterSwitchState ${traceState()}"
     List children = getChildDevices() ?: []
     def dev = masterDevice ?: children.find { c -> c?.deviceNetworkId?.toString() == fastGroupDni() }
     if (!dev) return
@@ -2684,6 +2872,7 @@ private void sendMasterEventIfChanged(dev, String name, value) {
 // read of one cached value per light that sends nothing unless something changed, so a duplicate
 // run that slips through costs almost nothing and needs no guard.
 void requestMasterStateReconciliation() {
+    if (settings?.traceLogging) log.debug "TRACE requestMasterStateReconciliation ${traceState()}"
     runInMillis(MASTER_RECONCILE_DEBOUNCE_MS, "reconcileMasterSwitchState", [overwrite: true])
 }
 
@@ -2697,10 +2886,12 @@ private void reconcileIfSwitchChanged(String before, String after) {
 // by an older version (which passed a token) still runs after an upgrade.
 @SuppressWarnings("unused")
 def reconcileMasterSwitchState(Map data = null) {
+    if (settings?.traceLogging) log.debug "TRACE reconcileMasterSwitchState ${traceState()}"
     updateMasterSwitchState()
 }
 
 void groupChildOn(device) {
+    if (settings?.traceLogging) log.debug "TRACE groupChildOn dni=${device?.deviceNetworkId} ${traceState()}"
     sendBulkSetPower(LIFX_FULL_ON, 0)
     try { device.sendEvent(name: "switch", value: "on") } catch (Throwable t) { log.debug "sendEvent(switch) failed: ${t.message}" }
     // Brings onMemberCount along with the lights just switched (it previously stayed stale).
@@ -2708,12 +2899,14 @@ void groupChildOn(device) {
 }
 
 void groupChildOff(device) {
+    if (settings?.traceLogging) log.debug "TRACE groupChildOff dni=${device?.deviceNetworkId} ${traceState()}"
     sendBulkSetPower(LIFX_FULL_OFF, 0)
     try { device.sendEvent(name: "switch", value: "off") } catch (Throwable t) { log.debug "sendEvent(switch) failed: ${t.message}" }
     requestMasterStateReconciliation()
 }
 
 void groupChildSetLevel(device, value, duration = 0) {
+    if (settings?.traceLogging) log.debug "TRACE groupChildSetLevel dni=${device?.deviceNetworkId} v=${value} ${traceState()}"
     Integer level = clampInt(safeInt(value) ?: 0, PERCENT_MIN, PERCENT_MAX)
     sendBulkSetLevel(level, durationMs(duration))
     try {
@@ -2724,6 +2917,7 @@ void groupChildSetLevel(device, value, duration = 0) {
 }
 
 void groupChildSetColor(device, Map colorMap, duration = 0) {
+    if (settings?.traceLogging) log.debug "TRACE groupChildSetColor dni=${device?.deviceNetworkId} ${traceState()}"
     Map cmap = colorMap ?: [:]
     Integer hue100 = clampInt(safeInt(cmap.hue) ?: 0, PERCENT_MIN, PERCENT_MAX)
     Integer sat100 = clampInt(intOrDefault(cmap.saturation, 100), PERCENT_MIN, PERCENT_MAX)
@@ -2746,14 +2940,17 @@ void groupChildSetColor(device, Map colorMap, duration = 0) {
 }
 
 void groupChildSetHue(device, value) {
+    if (settings?.traceLogging) log.debug "TRACE groupChildSetHue dni=${device?.deviceNetworkId} ${traceState()}"
     groupChildSetColor(device, [hue: value, saturation: intOrDefault(device.currentValue('saturation'), 100)], 0)
 }
 
 void groupChildSetSaturation(device, value) {
+    if (settings?.traceLogging) log.debug "TRACE groupChildSetSaturation dni=${device?.deviceNetworkId} ${traceState()}"
     groupChildSetColor(device, [hue: device.currentValue('hue') ?: 0, saturation: value], 0)
 }
 
 void groupChildSetColorTemperature(device, temperature = 3000, duration = 0) {
+    if (settings?.traceLogging) log.debug "TRACE groupChildSetColorTemperature dni=${device?.deviceNetworkId} v=${temperature} ${traceState()}"
     Integer kelvin = clampInt(safeInt(temperature) ?: 3000, 1500, 9000)
     // Same principle as groupChildSetColor(): level is independent, preserved from current state.
     Integer lvl = clampInt(intOrDefault(device.currentValue('level'), 75), PERCENT_MIN, PERCENT_MAX)
@@ -2767,6 +2964,7 @@ void groupChildSetColorTemperature(device, temperature = 3000, duration = 0) {
 }
 
 void groupChildRefresh(device) {
+    if (settings?.traceLogging) log.debug "TRACE groupChildRefresh dni=${device?.deviceNetworkId} ${traceState()}"
     updateMasterSwitchState(device)
 }
 
@@ -2788,11 +2986,13 @@ private void runColorEffectGroup(String baseColorName, String targetColorName, I
 }
 
 void groupChildBreathe(device, baseColorName, targetColorName, speedSeconds = null, baseBrightness = null, targetBrightness = null) {
+    if (settings?.traceLogging) log.debug "TRACE groupChildBreathe dni=${device?.deviceNetworkId} ${traceState()}"
     runColorEffectGroup(baseColorName as String, targetColorName as String, resolvePeriodMs(speedSeconds as String, BREATHE_PERIOD_MS), WAVEFORM_SINE,
         resolveBrightnessPercent(baseBrightness as String), resolveBrightnessPercent(targetBrightness as String))
 }
 
 void groupChildPulse(device, baseColorName, targetColorName, speedSeconds = null, baseBrightness = null, targetBrightness = null) {
+    if (settings?.traceLogging) log.debug "TRACE groupChildPulse dni=${device?.deviceNetworkId} ${traceState()}"
     runColorEffectGroup(baseColorName as String, targetColorName as String, resolvePeriodMs(speedSeconds as String, PULSE_PERIOD_MS), WAVEFORM_PULSE,
         resolveBrightnessPercent(baseBrightness as String), resolveBrightnessPercent(targetBrightness as String))
 }
@@ -3154,10 +3354,12 @@ Map rowForChild(device) {
 }
 
 void childOnOffFallback(device, String value) {
+    if (settings?.traceLogging) log.debug "TRACE childOnOffFallback dni=${device?.deviceNetworkId} v=${value} ${traceState()}"
     if ((value ?: "").toString() == "off") childOff(device) else childOn(device)
 }
 
 void childOn(device) {
+    if (settings?.traceLogging) log.debug "TRACE childOn dni=${device?.deviceNetworkId} ${traceState()}"
     Map row = rowForManagedChild(device)
     String switchBefore = childSwitchValue(device)
     sendSetPower(row, LIFX_FULL_ON, 0)
@@ -3240,6 +3442,7 @@ private String deriveColorName(Integer hue100, Integer sat100, Integer kelvin) {
 }
 
 void childOff(device) {
+    if (settings?.traceLogging) log.debug "TRACE childOff dni=${device?.deviceNetworkId} ${traceState()}"
     Map row = rowForManagedChild(device)
     String switchBefore = childSwitchValue(device)
     if ((device?.getDataValue("effectActive") ?: "false") == "true") {
@@ -3264,6 +3467,7 @@ void childOff(device) {
 }
 
 void childSetLevel(device, value, duration = 0) {
+    if (settings?.traceLogging) log.debug "TRACE childSetLevel dni=${device?.deviceNetworkId} v=${value} ${traceState()}"
     Integer level = clampInt(safeInt(value) ?: 0, PERCENT_MIN, PERCENT_MAX)
     Map row = rowForManagedChild(device)
     String switchBefore = childSwitchValue(device)
@@ -3336,6 +3540,7 @@ void childSetLevel(device, value, duration = 0) {
 }
 
 void childSetColorTemperature(device, temp, level = null, duration = 0) {
+    if (settings?.traceLogging) log.debug "TRACE childSetColorTemperature dni=${device?.deviceNetworkId} v=${temp} ${traceState()}"
     Map row = rowForManagedChild(device)
     String switchBefore = childSwitchValue(device)
     // A real SET_COLOR (sent below regardless of branch) cancels any running Breathe/Pulse waveform,
@@ -3369,6 +3574,7 @@ void childSetColorTemperature(device, temp, level = null, duration = 0) {
 }
 
 void childSetColor(device, Map colorMap, duration = 0) {
+    if (settings?.traceLogging) log.debug "TRACE childSetColor dni=${device?.deviceNetworkId} ${traceState()}"
     Map row = rowForManagedChild(device)
     String switchBefore = childSwitchValue(device)
     // See childSetColorTemperature(): a real SET_COLOR (sent below) cancels any running effect, so
@@ -3410,14 +3616,17 @@ void childSetColor(device, Map colorMap, duration = 0) {
 }
 
 void childSetHue(device, value) {
+    if (settings?.traceLogging) log.debug "TRACE childSetHue dni=${device?.deviceNetworkId} ${traceState()}"
     childSetColor(device, [hue: value, saturation: intOrDefault(device.currentValue('saturation'), 100), level: intOrDefault(device.currentValue('level'), 100)], 0)
 }
 
 void childSetSaturation(device, value) {
+    if (settings?.traceLogging) log.debug "TRACE childSetSaturation dni=${device?.deviceNetworkId} ${traceState()}"
     childSetColor(device, [hue: device.currentValue('hue') ?: 0, saturation: value, level: intOrDefault(device.currentValue('level'), 100)], 0)
 }
 
 void childSetInfraredLevel(device, value) {
+    if (settings?.traceLogging) log.debug "TRACE childSetInfraredLevel dni=${device?.deviceNetworkId} v=${value} ${traceState()}"
     Map row = rowForManagedChild(device)
     Integer level = clampInt(safeInt(value) ?: 0, PERCENT_MIN, PERCENT_MAX)
     sendLifxToRow(row, LIFX_MSG.LIGHT_SET_INFRARED, u16le(scalePercentToLifx(level)), false, false, "parseChildLifx", 1, 0) // no ACK: nothing reads it
@@ -3506,18 +3715,21 @@ private void runColorEffect(Map row, device, String baseColorName, String target
 }
 
 void childBreathe(device, baseColorName, targetColorName, speedSeconds = null, baseBrightness = null, targetBrightness = null) {
+    if (settings?.traceLogging) log.debug "TRACE childBreathe dni=${device?.deviceNetworkId} ${traceState()}"
     Integer periodMs = resolvePeriodMs(speedSeconds as String, BREATHE_PERIOD_MS)
     runColorEffect(rowForManagedChild(device), device, baseColorName as String, targetColorName as String, periodMs, WAVEFORM_SINE,
         resolveBrightnessPercent(baseBrightness as String), resolveBrightnessPercent(targetBrightness as String))
 }
 
 void childPulse(device, baseColorName, targetColorName, speedSeconds = null, baseBrightness = null, targetBrightness = null) {
+    if (settings?.traceLogging) log.debug "TRACE childPulse dni=${device?.deviceNetworkId} ${traceState()}"
     Integer periodMs = resolvePeriodMs(speedSeconds as String, PULSE_PERIOD_MS)
     runColorEffect(rowForManagedChild(device), device, baseColorName as String, targetColorName as String, periodMs, WAVEFORM_PULSE,
         resolveBrightnessPercent(baseBrightness as String), resolveBrightnessPercent(targetBrightness as String))
 }
 
 void childRefresh(device) {
+    if (settings?.traceLogging) log.debug "TRACE childRefresh dni=${device?.deviceNetworkId} ${traceState()}"
     // Returns at once: nothing here sleeps in the caller (Rule Machine, dashboard, Google Home).
     // Before 1.6.12 this slept 80-160 ms and also sent GET_POWER, which only repeated the power
     // value LightState already carries - one more packet and one more parse execution per refresh.
@@ -3533,6 +3745,7 @@ void childRefresh(device) {
 
 @SuppressWarnings("unused")
 void childRefreshInfrared(Map data) {
+    if (settings?.traceLogging) log.debug "TRACE childRefreshInfrared dni=${data?.dni} ${traceState()}"
     def child = data?.dni ? getChildDevice(data.dni.toString()) : null
     if (!child) return
     Map row = rowForManagedChild(child)
@@ -3589,6 +3802,7 @@ void sendLifxToRow(Map row, Integer messageType, List<Integer> payload = [], Boo
 
 @SuppressWarnings("unused")
 def parseChildLifx(response) {
+    if (settings?.traceLogging) log.debug "TRACE parseChildLifx ${traceState()}"
     Map parsed = parseLifxResponse(response)
     if (!parsed || parsed.error) return
     // Decide from the message type alone whether there is anything to do, before reading the saved

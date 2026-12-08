@@ -1,7 +1,7 @@
 /*
  * LIFX Local Plus Colour
  * Namespace: Hubitat Integrations
- * Version: 1.5.8
+ * Version: 1.5.9
  * Parent app: LIFX Light Manager 1.6.9+
  * Full version history: see git log and the README.
  * Google Home compatibility notes:
@@ -46,7 +46,17 @@ metadata {
 }
 
 def installed() { initialize() }
-def updated() { initialize() }
+def updated() {
+    // Debug logging switches itself off an hour after it is turned on.
+    if (debugLogging) runIn(3600, "debugLoggingOff") else unschedule("debugLoggingOff")
+    initialize()
+}
+
+def debugLoggingOff() {
+    device.updateSetting("debugLogging", [value: "false", type: "bool"])
+    log.info "${device.displayName}: debug logging switched off after an hour"
+}
+
 def initialize() {
     try { sendEvent(name: "uid", value: getDataValue('uid') ?: deviceNetworkId) } catch (Throwable t) { log.debug "sendEvent(uid) failed: ${t.message}" }
     try { sendEvent(name: "lanIp", value: getDataValue('ip') ?: '') } catch (Throwable t) { log.debug "sendEvent(lanIp) failed: ${t.message}" }
@@ -69,10 +79,11 @@ private void initialiseGoogleSafeState() {
     try { if (device.currentValue("infraredLevel") == null) sendEvent(name: "infraredLevel", value: 0, displayed: false) } catch (Throwable t) { log.debug "sendEvent(infraredLevel) failed: ${t.message}" }
 }
 def poll() { refresh() }
-def refresh() { if (!requireParent()) return; parent.childRefresh(device) }
-def on() { fastPower("on") }
-def off() { fastPower("off") }
+def refresh() { if (debugLogging) log.debug "${device.displayName}: refresh()"; if (!requireParent()) return; parent.childRefresh(device) }
+def on() { if (debugLogging) log.debug "${device.displayName}: on()"; fastPower("on") }
+def off() { if (debugLogging) log.debug "${device.displayName}: off()"; fastPower("off") }
 def applyDefault() {
+    if (debugLogging) log.debug "${device.displayName}: applyDefault()"
     setLevel(defaultLevel == null ? 75 : defaultLevel, 0)
     setColorTemperature(defaultColorTemperature ?: 3000)
 }
@@ -94,6 +105,7 @@ private Integer lifxPort() {
 private void fastPower(String value) {
     String ip = lifxIp()
     if (!ip) {
+        if (debugLogging) log.debug "${device.displayName}: no IP stored, asking the app to send ${value}"
         try { parent.childOnOffFallback(device, value) } catch (Throwable t) { log.warn "No LIFX IP stored for ${device.displayName}; cannot send fast ${value}: ${t.message}" }
         return
     }
@@ -153,6 +165,7 @@ private void fastPower(String value) {
     // SetLightPower (117) does not change brightness on the bulb, so `level` is left untouched here.
     // Fast path bypasses the parent app entirely for speed, so it must separately trigger Master
     // Switch reconciliation - childOn()/childOff() in the app do this, but this path never calls them.
+    if (debugLogging) log.debug "${device.displayName}: sent ${value} to ${ip}, asking the app to update the Master Switch"
     try { parent.requestMasterStateReconciliation() } catch (Throwable t) { log.debug "requestMasterStateReconciliation() failed: ${t.message}" }
 }
 
@@ -216,12 +229,12 @@ private String bytesToHex(List<Integer> bytes) {
     return (bytes ?: []).collect { String.format('%02X', (it ?: 0) & 0xFF) }.join('')
 }
 
-def setLevel(value, duration = 0) { if (!requireParent()) return; parent.childSetLevel(device, value, duration) }
-def setColorTemperature(value, level = null, duration = 0) { if (!requireParent()) return; parent.childSetColorTemperature(device, value, level, duration) }
-def setColor(Map value) { if (!requireParent()) return; parent.childSetColor(device, value ?: [:], value?.duration ?: 0) }
-def setHue(value) { if (!requireParent()) return; parent.childSetHue(device, value) }
-def setSaturation(value) { if (!requireParent()) return; parent.childSetSaturation(device, value) }
-def breathe(baseColour, targetColour, speedSeconds = null, baseBrightness = null, targetBrightness = null) { if (!requireParent()) return; parent.childBreathe(device, baseColour, targetColour, speedSeconds, baseBrightness, targetBrightness) }
-def pulse(baseColour, targetColour, speedSeconds = null, baseBrightness = null, targetBrightness = null) { if (!requireParent()) return; parent.childPulse(device, baseColour, targetColour, speedSeconds, baseBrightness, targetBrightness) }
+def setLevel(value, duration = 0) { if (debugLogging) log.debug "${device.displayName}: setLevel(${value}, ${duration})"; if (!requireParent()) return; parent.childSetLevel(device, value, duration) }
+def setColorTemperature(value, level = null, duration = 0) { if (debugLogging) log.debug "${device.displayName}: setColorTemperature(${value}, ${level}, ${duration})"; if (!requireParent()) return; parent.childSetColorTemperature(device, value, level, duration) }
+def setColor(Map value) { if (debugLogging) log.debug "${device.displayName}: setColor(${value})"; if (!requireParent()) return; parent.childSetColor(device, value ?: [:], value?.duration ?: 0) }
+def setHue(value) { if (debugLogging) log.debug "${device.displayName}: setHue(${value})"; if (!requireParent()) return; parent.childSetHue(device, value) }
+def setSaturation(value) { if (debugLogging) log.debug "${device.displayName}: setSaturation(${value})"; if (!requireParent()) return; parent.childSetSaturation(device, value) }
+def breathe(baseColour, targetColour, speedSeconds = null, baseBrightness = null, targetBrightness = null) { if (debugLogging) log.debug "${device.displayName}: breathe(${baseColour}, ${targetColour}, ${speedSeconds}, ${baseBrightness}, ${targetBrightness})"; if (!requireParent()) return; parent.childBreathe(device, baseColour, targetColour, speedSeconds, baseBrightness, targetBrightness) }
+def pulse(baseColour, targetColour, speedSeconds = null, baseBrightness = null, targetBrightness = null) { if (debugLogging) log.debug "${device.displayName}: pulse(${baseColour}, ${targetColour}, ${speedSeconds}, ${baseBrightness}, ${targetBrightness})"; if (!requireParent()) return; parent.childPulse(device, baseColour, targetColour, speedSeconds, baseBrightness, targetBrightness) }
 
-def setInfraredLevel(value) { if (!requireParent()) return; parent.childSetInfraredLevel(device, value) }
+def setInfraredLevel(value) { if (debugLogging) log.debug "${device.displayName}: setInfraredLevel(${value})"; if (!requireParent()) return; parent.childSetInfraredLevel(device, value) }
