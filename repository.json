@@ -55,6 +55,18 @@
         "Tools & Utilities"
       ],
       "id": "4d7a2e91-0c35-4b8f-a6e2-9f1c3b5d7e80"
+    },
+    {
+      "name": "Orbit B-hyve",
+      "category": "Integrations",
+      "location": "https://raw.githubusercontent.com/GordonThelander/hubitat-bhyve/main/packageManifest.json",
+      "description": "Controls Orbit b-hyve irrigation timers through the b-hyve cloud, with one Valve and Switch device per zone and live state over a websocket. Drivers only, no app. Reports battery voltage, signal and rain delay, and corrects missed state every 15 minutes.",
+      "tags": [
+        "Irrigation",
+        "Valves",
+        "Cloud"
+      ],
+      "id": "19396af4-e594-4a02-a644-78d1281b8b39"
     }
   ]
 }
