@@ -1,6 +1,6 @@
 # LIFX Light Manager for Hubitat
 
-**Version:** 1.6.13
+**Version:** 1.6.14
 
 LIFX Light Manager is a Hubitat app and driver package for discovering, creating and locally controlling LIFX lights. It combines LIFX Cloud metadata with local LAN discovery so devices can be named and classified accurately, then controlled locally over the network after child devices are created.
 
@@ -136,8 +136,8 @@ Updating the selected child refreshes the stored device data and the visible `La
 
 | Component | Version |
 |---|---|
-| Package | 1.6.13 |
-| App | 1.6.13 |
+| Package | 1.6.14 |
+| App | 1.6.14 |
 | White Mono driver | 1.5.8 |
 | Tunable White driver | 1.5.8 |
 | Colour driver | 1.5.9 |
@@ -158,6 +158,8 @@ This project takes its structural cues for the LIFX LAN packet layer from Robert
 Meghan Clark's **lifxlan** Python library (MIT licensed) was also consulted as reference material for the LIFX LAN protocol layer during development.
 
 ## Status
+
+**1.6.14:** Lights now follow changes made outside Hubitat. Once a minute the app reads every light's on/off, brightness and colour from the LIFX Cloud. It uses the token you already entered and one request covers all your lights. A light is updated in Hubitat only when it differs, so a light switched in the LIFX app, by a voice assistant or by a LIFX schedule now shows correctly in Hubitat and in your rules. A light Hubitat changed in the last 45 seconds is left alone, and a minute with no changes touches no device. It is on by default when a LIFX token is set, and you can turn it off under Advanced > Status from the LIFX Cloud. It starts by itself at the next morning's maintenance run, or at once when you open the app.
 
 **1.6.13:** Background discovery no longer runs at the moment the hub restarts each day: it now runs at 03:40, the WiFi check at 03:55 and the firmware check at 04:15, clear of 04:45-05:20. A discovery that a restart interrupted, or that started over 10 minutes ago, is reset to idle instead of staying stuck (saved lights, child devices and settings are kept). Upgraded installs move to the new times by themselves on the first scheduled job or main-page view after the upgrade; pressing Done in the app does it too. A light switching no longer makes the app re-check every light; it only updates the Master Switch when something actually changed, and Master Switch commands look each light up once. New Advanced > Troubleshooting switch, "Enable trace logging", writes one debug line per app execution for deep troubleshooting and turns itself off after an hour. The lights' and the Master Switch's "Enable debug logging" setting now works, logging each command, and also turns itself off after an hour.
 
