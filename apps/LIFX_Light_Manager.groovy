@@ -11,6 +11,8 @@
  * - A light that changed in Hubitat in the last 45 seconds is left alone for that minute, so the
  *   cloud's view of a command still on its way never undoes the command.
  * - On by default when a token is set; it can be switched off on the app's page.
+ * - A minute in which the cloud reports nothing new reads no device: the cloud's last answer for
+ *   each light is kept in memory, and which light is which is worked out once an hour.
  *
  * 1.6.13 - background Discovery no longer runs at the moment the hub restarts, and recovers if it
  *   is interrupted; a trace logging switch for troubleshooting; the lights' debug logging works:
@@ -1471,6 +1473,11 @@ Map flattenCloudLight(Map item) {
 // The last check's result for the app's page. Kept in memory, not in state: writing state every
 // minute would cost a state round trip each time for a line of text.
 @Field static volatile String cloudStatusNote = ""
+// Per child DNI: the cloud's last state for that light, so a quiet minute touches no device at all,
+// and the cloud id each child matches, worked out once instead of reading every child every minute.
+@Field static java.util.concurrent.ConcurrentHashMap<String, String> cloudSeen = new java.util.concurrent.ConcurrentHashMap<String, String>()
+@Field static java.util.concurrent.ConcurrentHashMap<String, String> cloudIdByDni = new java.util.concurrent.ConcurrentHashMap<String, String>()
+@Field static volatile Long cloudIdsBuiltAt = 0L
 
 Boolean cloudStatusEnabled() {
     if (!configuredLifxCloudToken()) return false
@@ -1479,6 +1486,8 @@ Boolean cloudStatusEnabled() {
 }
 
 void configureCloudStatus() {
+    cloudIdByDni.clear()
+    cloudSeen.clear()
     try { unschedule("pollCloudStatus") } catch (Throwable t) { log.debug "unschedule(pollCloudStatus) failed: ${t.message}" }
     if (!cloudStatusEnabled()) { cloudStatusNote = "Off."; return }
     try { runEvery1Minute("pollCloudStatus") } catch (Throwable t) { log.warn "Could not schedule the LIFX Cloud status check: ${t.message}" }
@@ -1528,28 +1537,48 @@ void cloudStatusResponse(resp, data) {
         if (id) byId[id] = item
     }
     Long nowMs = now()
+    if (cloudIdByDni.isEmpty() || nowMs - (cloudIdsBuiltAt ?: 0L) > 3600000L) buildCloudIds(byId, nowMs)
     Integer updated = 0
-    Integer matched = 0
-    (getChildDevices() ?: []).each { child ->
-        if (!isManagedLifxLightChild(child)) return
-        Map item = cloudItemForChild(child, byId)
+    Integer changedInCloud = 0
+    cloudIdByDni.each { String dni, String cloudId ->
+        Map item = byId[cloudId] as Map
         if (!item) return
-        matched++
+        Map color = item.color instanceof Map ? item.color as Map : [:]
+        String seen = "${item.power}|${item.brightness}|${color.hue}|${color.saturation}|${color.kelvin}"
+        if (cloudSeen[dni] == seen) return
+        changedInCloud++
+        def child = getChildDevice(dni)
+        if (!child) return
+        // Not recorded while Hubitat itself changed the light moments ago, so the next minute looks again.
         if (changedWithin(child, nowMs)) return
         if (applyCloudState(child, item)) updated++
+        cloudSeen[dni] = seen
     }
-    cloudStatusNote = "Last check ${at}: ${matched} light${matched == 1 ? '' : 's'} read, ${updated} updated."
+    cloudStatusNote = "Last check ${at}: ${cloudIdByDni.size()} lights followed, ${changedInCloud} changed in the cloud, ${updated} updated here."
 }
 
-private Map cloudItemForChild(child, Map byId) {
-    for (String key in ["lanUid", "uid", "cloudUid", "controlUid"]) {
+private void buildCloudIds(Map byId, Long nowMs) {
+    cloudIdByDni.clear()
+    cloudSeen.clear()
+    (getChildDevices() ?: []).each { child ->
+        if (!isManagedLifxLightChild(child)) return
+        String cloudId = cloudIdForChild(child, byId)
+        String dni = ""
+        try { dni = child.deviceNetworkId?.toString() ?: "" } catch (Throwable t) { log.debug "dni failed: ${t.message}" }
+        if (cloudId && dni) cloudIdByDni[dni] = cloudId
+    }
+    cloudIdsBuiltAt = nowMs
+}
+
+private String cloudIdForChild(child, Map byId) {
+    for (String key in ["cloudUid", "controlUid", "lanUid", "uid"]) {
         String id = normaliseCloudId(childDataValue(child, key))
-        if (id && byId[id]) return byId[id] as Map
+        if (id && byId[id]) return id
     }
     String dni = ""
     try { dni = child.deviceNetworkId?.toString() ?: "" } catch (Throwable t) { log.debug "dni failed: ${t.message}" }
     String fromDni = normaliseCloudId(dni.replaceFirst("lifx-curated-", ""))
-    return fromDni ? byId[fromDni] as Map : null
+    return (fromDni && byId[fromDni]) ? fromDni : null
 }
 
 private Boolean changedWithin(child, Long nowMs) {
