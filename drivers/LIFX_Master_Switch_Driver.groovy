@@ -1,7 +1,7 @@
 /*
  * LIFX Master Switch
  * Namespace: Hubitat Integrations
- * Version: 1.5.4
+ * Version: 1.5.5
  * Parent app: LIFX Light Manager 1.6.0+
  *
  * Purpose:
@@ -44,17 +44,28 @@ metadata {
 }
 
 def installed() { initialize() }
-def updated() { initialize() }
+def updated() {
+    // Debug logging switches itself off an hour after it is turned on.
+    if (debugLogging) runIn(3600, "debugLoggingOff") else unschedule("debugLoggingOff")
+    initialize()
+}
+
+def debugLoggingOff() {
+    device.updateSetting("debugLogging", [value: "false", type: "bool"])
+    log.info "${device.displayName}: debug logging switched off after an hour"
+}
+
 def initialize() {
     try { if (device.currentValue("level") == null) sendEvent(name: "level", value: (defaultCtLevel == null ? 75 : defaultCtLevel) as Integer, unit: "%") } catch (Throwable t) { log.debug "sendEvent(level) failed: ${t.message}" }
     try { if (device.currentValue("switch") == null) sendEvent(name: "switch", value: "off") } catch (Throwable t) { log.debug "sendEvent(switch) failed: ${t.message}" }
     try { refresh() } catch (Throwable t) { log.debug "refresh(...) failed: ${t.message}" }
 }
 def poll() { refresh() }
-def refresh() { if (!requireParent()) return; parent.groupChildRefresh(device) }
-def on() { if (!requireParent()) return; parent.groupChildOn(device) }
-def off() { if (!requireParent()) return; parent.groupChildOff(device) }
+def refresh() { if (debugLogging) log.debug "${device.displayName}: refresh()"; if (!requireParent()) return; parent.groupChildRefresh(device) }
+def on() { if (debugLogging) log.debug "${device.displayName}: on()"; if (!requireParent()) return; parent.groupChildOn(device) }
+def off() { if (debugLogging) log.debug "${device.displayName}: off()"; if (!requireParent()) return; parent.groupChildOff(device) }
 def setLevel(value, duration = 0) {
+    if (debugLogging) log.debug "${device.displayName}: setLevel(${value}, ${duration})"
     if (!requireParent()) return
     parent.groupChildSetLevel(device, value, duration)
 }
@@ -66,17 +77,20 @@ private Boolean requireParent() {
 }
 
 def setColor(Map colorMap) {
+    if (debugLogging) log.debug "${device.displayName}: setColor(${colorMap})"
     if (!requireParent()) return
     Map cmap = colorMap ?: [:]
     parent.groupChildSetColor(device, cmap, cmap.duration ?: 0)
 }
 
 def setHue(value) {
+    if (debugLogging) log.debug "${device.displayName}: setHue(${value})"
     if (!requireParent()) return
     parent.groupChildSetHue(device, value)
 }
 
 def setSaturation(value) {
+    if (debugLogging) log.debug "${device.displayName}: setSaturation(${value})"
     if (!requireParent()) return
     parent.groupChildSetSaturation(device, value)
 }
@@ -86,25 +100,30 @@ def setSaturation(value) {
 // intentionally ignored - it's an independent setting controlled via setLevel(), preserved
 // as-is by colour/temperature changes rather than accepted alongside them.
 def setColorTemperature(temperature, level = null, transitionTime = null) {
+    if (debugLogging) log.debug "${device.displayName}: setColorTemperature(${temperature}, ${level}, ${transitionTime})"
     if (!requireParent()) return
     parent.groupChildSetColorTemperature(device, temperature ?: (defaultColorTemperature ?: 3000), transitionTime ?: 0)
 }
 
 def setMasterColorTemperature(temperature) {
+    if (debugLogging) log.debug "${device.displayName}: setMasterColorTemperature(${temperature})"
     setColorTemperature(temperature ?: (defaultColorTemperature ?: 3000))
 }
 
 def applyDefault() {
+    if (debugLogging) log.debug "${device.displayName}: applyDefault()"
     setLevel(defaultCtLevel == null ? 75 : defaultCtLevel, 0)
     setColorTemperature(defaultColorTemperature ?: 3000)
 }
 
 def breathe(baseColour, targetColour, speedSeconds = null, baseBrightness = null, targetBrightness = null) {
+    if (debugLogging) log.debug "${device.displayName}: breathe(${baseColour}, ${targetColour}, ${speedSeconds}, ${baseBrightness}, ${targetBrightness})"
     if (!requireParent()) return
     parent.groupChildBreathe(device, baseColour, targetColour, speedSeconds, baseBrightness, targetBrightness)
 }
 
 def pulse(baseColour, targetColour, speedSeconds = null, baseBrightness = null, targetBrightness = null) {
+    if (debugLogging) log.debug "${device.displayName}: pulse(${baseColour}, ${targetColour}, ${speedSeconds}, ${baseBrightness}, ${targetBrightness})"
     if (!requireParent()) return
     parent.groupChildPulse(device, baseColour, targetColour, speedSeconds, baseBrightness, targetBrightness)
 }
