@@ -1,7 +1,16 @@
 /*
  * LIFX Light Manager
  * Namespace: Hubitat Integrations
- * Version: 1.6.13
+ * Version: 1.6.14
+ *
+ * 1.6.14 - the lights' on/off, brightness and colour follow changes made outside Hubitat (the LIFX
+ *   app, Google, a LIFX schedule), read from the LIFX Cloud once a minute:
+ * - One asynchronous request to the LIFX Cloud's list of lights each minute, with the Personal Access
+ *   Token already used for Discovery. It replaces nothing: timed LAN status polling stays as it was.
+ * - Only a light whose state differs from Hubitat's gets an event, so a quiet minute writes nothing.
+ * - A light that changed in Hubitat in the last 45 seconds is left alone for that minute, so the
+ *   cloud's view of a command still on its way never undoes the command.
+ * - On by default when a token is set; it can be switched off on the app's page.
  *
  * 1.6.13 - background Discovery no longer runs at the moment the hub restarts, and recovers if it
  *   is interrupted; a trace logging switch for troubleshooting; the lights' debug logging works:
@@ -112,7 +121,7 @@ preferences {
 
 // Shown as the main page's subtitle (see mainPage()) so the running app's version is visible
 // without opening the code editor. Bump alongside the header comment above on every release.
-@Field static final String APP_VERSION = "1.6.13"
+@Field static final String APP_VERSION = "1.6.14"
 
 @Field static final Integer LIFX_PORT = 56700
 
@@ -276,7 +285,7 @@ preferences {
 // marker with the one stored in state and, when it differs, re-applies the schedules and the
 // hub-restart subscription once (see ensureCurrentSchedules()). Change it whenever the schedules
 // or subscriptions change; leave it alone for releases that do not touch them.
-@Field static final String SCHEDULE_LAYOUT = "1.6.13"
+@Field static final String SCHEDULE_LAYOUT = "1.6.14"
 
 // Trace logging switches itself off this long after it is turned on.
 @Field static final Integer TRACE_LOGGING_SECONDS = 3600
@@ -311,6 +320,7 @@ def uninstalled() {
 // that this install now runs the current layout.
 void applyCurrentSchedules() {
     configureBackgroundMaintenance(false)
+    configureCloudStatus()
     subscribeToHubRestart()
     state.scheduleLayout = SCHEDULE_LAYOUT
 }
@@ -413,6 +423,8 @@ def appButtonHandler(String btn) {
     if (btn == "renameDiscoveredLightsBtn") renameDiscoveredLightsFromSettings()
     if (btn == "applyStatusPollingBtn") configureStatusPolling()
     if (btn == "pollStatusNowBtn") pollManagedChildSwitchStatus()
+    if (btn == "applyCloudStatusBtn") configureCloudStatus()
+    if (btn == "pollCloudStatusNowBtn") pollCloudStatus()
     if (btn == "checkFirmwareBtn") checkDeviceFirmware()
     if (btn == "checkWifiBtn") checkWifiSignal()
     if (btn == "applyBackgroundMaintenanceBtn") configureBackgroundMaintenance()
@@ -579,6 +591,17 @@ void renderMainPageContent(Boolean advanced) {
             input "applyStatusPollingBtn", "button", title: "Apply polling settings", submitOnChange: true
             input "pollStatusNowBtn", "button", title: "Poll status now", submitOnChange: true
             if (atomicState.statusPollingResult) { paragraph atomicState.statusPollingResult; atomicState.statusPollingResult = "" }
+        }
+        section("<b>Status from the LIFX Cloud</b>") {
+            paragraph "Once a minute, reads every light's on/off, brightness and colour from the LIFX Cloud with the token above, and updates a light here only when it differs, so changes made in the LIFX app, by Google or by a LIFX schedule show in Hubitat. One request a minute for all lights."
+            input "lifxCloudStatusEnabled", "bool",
+                title: "Follow light changes from the LIFX Cloud",
+                defaultValue: true,
+                required: false,
+                submitOnChange: true
+            input "applyCloudStatusBtn", "button", title: "Apply", submitOnChange: true
+            input "pollCloudStatusNowBtn", "button", title: "Check now", submitOnChange: true
+            if (cloudStatusNote) paragraph cloudStatusNote
         }
         section("<b>Firmware check</b>") {
             paragraph "Queries the LIFX LAN firmware version for every saved device with a known IP address, including devices not yet installed as child devices. Manual/on-demand only - not part of automatic Discovery."
@@ -1438,6 +1461,157 @@ Map flattenCloudLight(Map item) {
         lastSeenCloud: item?.last_seen,
         secondsSinceSeen: item?.seconds_since_seen
     ]
+}
+
+// ---------------- Status from the LIFX Cloud (1.6.14) ----------------
+
+// A light that changed in Hubitat this recently is left alone: the cloud may not have caught up with
+// a command that is still on its way to the bulb.
+@Field static final Long CLOUD_STATUS_SETTLE_MS = 45000L
+// The last check's result for the app's page. Kept in memory, not in state: writing state every
+// minute would cost a state round trip each time for a line of text.
+@Field static volatile String cloudStatusNote = ""
+
+Boolean cloudStatusEnabled() {
+    if (!configuredLifxCloudToken()) return false
+    def v = settings?.lifxCloudStatusEnabled
+    return v == null || v == true || v?.toString() == "true"
+}
+
+void configureCloudStatus() {
+    try { unschedule("pollCloudStatus") } catch (Throwable t) { log.debug "unschedule(pollCloudStatus) failed: ${t.message}" }
+    if (!cloudStatusEnabled()) { cloudStatusNote = "Off."; return }
+    try { runEvery1Minute("pollCloudStatus") } catch (Throwable t) { log.warn "Could not schedule the LIFX Cloud status check: ${t.message}" }
+}
+
+// One asynchronous GET for every light; the hub is not held while LIFX answers.
+@SuppressWarnings("unused")
+void pollCloudStatus() {
+    if (settings?.traceLogging) log.debug "TRACE pollCloudStatus ${traceState()}"
+    String token = configuredLifxCloudToken()
+    if (!token || !cloudStatusEnabled()) {
+        try { unschedule("pollCloudStatus") } catch (Throwable t) { log.debug "unschedule(pollCloudStatus) failed: ${t.message}" }
+        return
+    }
+    try {
+        asynchttpGet("cloudStatusResponse", [
+            uri: "https://api.lifx.com",
+            path: "/v1/lights/all",
+            headers: ["Authorization": "Bearer ${token}", "Accept": "application/json"],
+            contentType: "application/json",
+            timeout: 15
+        ])
+    } catch (Throwable t) {
+        cloudStatusNote = "Last check could not be sent: ${html(safeMessage(t.message))}"
+    }
+}
+
+@SuppressWarnings("unused")
+void cloudStatusResponse(resp, data) {
+    String at = new Date().format("HH:mm:ss", location.timeZone)
+    Integer code = 0
+    try { code = resp?.status as Integer } catch (Throwable t) { log.debug "cloud status code failed: ${t.message}" }
+    if (code != 200) {
+        String why = code == 429 ? " (rate limited)" : (code == 401 || code == 403) ? " (check the token)" : ""
+        cloudStatusNote = "Last check ${at}: the LIFX Cloud answered ${code}${why}."
+        return
+    }
+    List lights = []
+    try { def j = resp.getJson(); if (j instanceof List) lights = j as List } catch (Throwable t) {
+        cloudStatusNote = "Last check ${at}: the LIFX Cloud's answer could not be read."
+        return
+    }
+    Map byId = [:]
+    lights.each { item ->
+        if (!(item instanceof Map) || item.connected != true) return
+        String id = normaliseCloudId(item.id)
+        if (id) byId[id] = item
+    }
+    Long nowMs = now()
+    Integer updated = 0
+    Integer matched = 0
+    (getChildDevices() ?: []).each { child ->
+        if (!isManagedLifxLightChild(child)) return
+        Map item = cloudItemForChild(child, byId)
+        if (!item) return
+        matched++
+        if (changedWithin(child, nowMs)) return
+        if (applyCloudState(child, item)) updated++
+    }
+    cloudStatusNote = "Last check ${at}: ${matched} light${matched == 1 ? '' : 's'} read, ${updated} updated."
+}
+
+private Map cloudItemForChild(child, Map byId) {
+    for (String key in ["lanUid", "uid", "cloudUid", "controlUid"]) {
+        String id = normaliseCloudId(childDataValue(child, key))
+        if (id && byId[id]) return byId[id] as Map
+    }
+    String dni = ""
+    try { dni = child.deviceNetworkId?.toString() ?: "" } catch (Throwable t) { log.debug "dni failed: ${t.message}" }
+    String fromDni = normaliseCloudId(dni.replaceFirst("lifx-curated-", ""))
+    return fromDni ? byId[fromDni] as Map : null
+}
+
+private Boolean changedWithin(child, Long nowMs) {
+    for (String attr in ["switch", "level"]) {
+        try {
+            def st = child.currentState(attr)
+            if (st?.date && nowMs - (st.date.time as Long) < CLOUD_STATUS_SETTLE_MS) return true
+        } catch (Throwable t) { log.debug "currentState(${attr}) failed: ${t.message}" }
+    }
+    return false
+}
+
+private Integer currentInt(child, String attr) {
+    try {
+        def v = child.currentValue(attr)
+        return v == null ? null : new BigDecimal(v.toString()).setScale(0, BigDecimal.ROUND_HALF_UP).intValue()
+    } catch (Throwable t) { return null }
+}
+
+private Boolean differs(child, String attr, Integer value, Integer tolerance) {
+    Integer cur = currentInt(child, attr)
+    return cur == null || Math.abs(cur - value) > tolerance
+}
+
+private Integer roundTo(value, BigDecimal factor) {
+    try { return (new BigDecimal(value.toString()) * factor).setScale(0, BigDecimal.ROUND_HALF_UP).intValue() } catch (Throwable t) { return 0 }
+}
+
+// Sends an event only for what differs from Hubitat's current value; returns whether anything did.
+private Boolean applyCloudState(child, Map item) {
+    Boolean any = false
+    String switchBefore = childSwitchValue(child)
+    String switchNow = item.power?.toString() == "on" ? "on" : "off"
+    if (switchNow != switchBefore) {
+        child.sendEvent(name: "switch", value: switchNow, descriptionText: "${child.displayName} was turned ${switchNow} outside Hubitat (LIFX Cloud)")
+        reconcileIfSwitchChanged(switchBefore, switchNow)
+        any = true
+    }
+    Integer level = roundTo(item.brightness ?: 0, 100G)
+    if (differs(child, "level", level, 1)) { child.sendEvent(name: "level", value: level, unit: "%"); any = true }
+
+    Map color = item.color instanceof Map ? item.color as Map : [:]
+    Boolean colourCapable = false
+    Boolean ctCapable = false
+    try { colourCapable = child.hasCommand("setColor") } catch (Throwable t) { log.debug "hasCommand failed: ${t.message}" }
+    try { ctCapable = child.hasCommand("setColorTemperature") } catch (Throwable t) { log.debug "hasCommand failed: ${t.message}" }
+    Integer hue100 = roundTo(color.hue ?: 0, 1G / 3.6G)
+    Integer sat100 = roundTo(color.saturation ?: 0, 100G)
+    Integer kelvin = safeInt(color.kelvin) ?: 0
+    Boolean colourChanged = false
+    if (colourCapable) {
+        if (differs(child, "hue", hue100, 1)) { child.sendEvent(name: "hue", value: hue100); colourChanged = true }
+        if (differs(child, "saturation", sat100, 1)) { child.sendEvent(name: "saturation", value: sat100); colourChanged = true }
+    }
+    if (ctCapable && kelvin > 0 && differs(child, "colorTemperature", kelvin, 49)) {
+        child.sendEvent(name: "colorTemperature", value: kelvin, unit: "K"); colourChanged = true
+    }
+    if (colourCapable && colourChanged) {
+        child.sendEvent(name: "colorMode", value: sat100 > 0 ? "RGB" : "CT")
+        child.sendEvent(name: "colorName", value: deriveColorName(hue100, sat100, kelvin ?: 3500))
+    }
+    return any || colourChanged
 }
 
 String normaliseCloudId(value) {

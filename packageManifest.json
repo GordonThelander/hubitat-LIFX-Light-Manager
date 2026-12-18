@@ -1,7 +1,7 @@
 {
   "packageName": "LIFX Light Manager",
   "author": "Gordon Thelander",
-  "version": "1.6.13",
+  "version": "1.6.14",
   "minimumHEVersion": "1.0.0",
   "dateReleased": "2026-12-08",
   "releaseNotes": "1.6.13: Background discovery no longer runs at the moment the hub restarts each day (it now runs at 03:40, the WiFi check at 03:55 and the firmware check at 04:15), and a discovery interrupted by a restart is reset instead of staying stuck. Upgraded installs move to the new times by themselves. A light switching no longer makes the app re-check every light; it only updates the Master Switch when something actually changed. A trace logging switch for troubleshooting (Advanced > Troubleshooting), which turns itself off after an hour. The lights' and Master Switch's debug logging setting now works, and also turns itself off after an hour.",
@@ -14,7 +14,7 @@
       "required": true,
       "oauth": false,
       "primary": true,
-      "version": "1.6.13"
+      "version": "1.6.14"
     }
   ],
   "drivers": [
