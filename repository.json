@@ -74,7 +74,7 @@
       "location": "https://raw.githubusercontent.com/GordonThelander/hubitat-myair/main/packageManifest.json",
       "description": "Controls an Advantage Air MyAir ducted aircon over your own network through the MyAir wall tablet's local API, no cloud account. A setup app finds the tablet; the aircon works as a thermostat, each zone as a dimmer (damper opening), with two-way updates and offline detection.",
       "tags": [
-        "Climate",
+        "Climate Control",
         "LAN"
       ]
     }
